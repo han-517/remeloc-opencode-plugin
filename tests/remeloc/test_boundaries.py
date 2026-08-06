@@ -4,6 +4,7 @@ import sys
 from pathlib import Path
 
 from remeloc.agent_tasks import normalize_opencode_export
+from remeloc.compiler import classify_task
 from remeloc.git_history import scan_commit_candidates
 from remeloc.initialize import initialize_repository
 from remeloc.repository import RepoLayout, repo_fingerprint
@@ -98,7 +99,9 @@ def test_recovered_assistant_error_does_not_reject_completed_task(
     assert task.validation["has_error"] is False
 
 
-def test_init_records_worker_interpreter_and_selected_components(tmp_path: Path) -> None:
+def test_init_records_worker_interpreter_and_selected_components(
+    tmp_path: Path,
+) -> None:
     root = _repo(tmp_path)
     (root / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
     _git(root, "add", "app.py")
@@ -113,3 +116,17 @@ def test_init_records_worker_interpreter_and_selected_components(tmp_path: Path)
     assert config["components"]["graph"] is False
     assert config["components"]["agent_tasks"] is False
     assert config["components"]["plugin"] is False
+
+
+def test_feature_classification_ignores_incidental_docs_and_tests() -> None:
+    feature = (
+        "Implement add_many(numbers) in src/sample/simple.py. "
+        "Add tests and a short README usage example."
+    )
+
+    assert classify_task(feature) == ("feature_request", "other_feature")
+    assert classify_task("Update README with an example") == (
+        "documentation",
+        "general",
+    )
+    assert classify_task("Add tests for add_one") == ("test", "general")

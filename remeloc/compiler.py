@@ -26,6 +26,14 @@ def classify_task(text: str) -> Tuple[str, str]:
     """Conservative engineering fallback for the paper taxonomy."""
 
     lowered = text.lower()
+    feature_action = bool(
+        re.search(r"\b(implement|introduce|support|expose)\b", lowered)
+        or re.search(
+            r"\badd\s+(?!(?:(?:an?|the)\s+)?(?:unit\s+)?"
+            r"(?:tests?|documentation|docs?|readme|examples?)\b)",
+            lowered,
+        )
+    )
     top_rules = [
         ("security", ("security", "vulnerability", "cve", "permission leak")),
         ("performance", ("performance", "faster", "latency", "memory usage")),
@@ -37,6 +45,8 @@ def classify_task(text: str) -> Tuple[str, str]:
     task_type = "feature_request"
     for label, terms in top_rules:
         if any(term in lowered for term in terms):
+            if feature_action and label in {"documentation", "test"}:
+                continue
             task_type = label
             break
     if task_type != "feature_request":
@@ -224,7 +234,7 @@ The retrieved historical cases most often changed:
 
 ## Historical Patch Surface
 
-{surfaces or '- No reusable patch surface has been recorded.'}
+{surfaces or "- No reusable patch surface has been recorded."}
 
 ## Decision Checklist
 
@@ -242,7 +252,7 @@ Before editing, run a graph relation search on at least one concrete candidate f
 
 ## Historical Evidence
 
-{evidence_lines or '- No evidence recorded.'}
+{evidence_lines or "- No evidence recorded."}
 
 ## Source Query
 
