@@ -1,0 +1,102 @@
+[project]
+name = "remeloc"
+version = "0.1.0"
+description = "Repository memory and localization tools for coding agents"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+
+keywords = ["code-analysis", "localization", "repository-tools", "agent-tools"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+dependencies = [
+    "networkx>=3.0,<3.5",
+    "python-dotenv>=1.0.0",
+]
+
+[project.scripts]
+remeloc = "remeloc.cli:main"
+
+[project.optional-dependencies]
+research = [
+    "datasets>=2.0.0",
+    "claude-agent-sdk>=0.1.0",
+]
+dev = [
+    "pytest>=7.0.0",
+    "black>=23.0.0",
+    "mypy>=1.0.0",
+    "ruff>=0.1.0",
+]
+
+[tool.uv]
+index-url = "https://pypi.org/simple"
+
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["utils*", "remeloc*"]
+exclude = ["tests*", "scripts*"]
+
+[tool.setuptools.package-data]
+"*" = ["*.txt", "*.md", "*.json", "*.toml"]
+"remeloc" = ["assets/*.ts"]
+
+[tool.mypy]
+python_version = "3.11"
+warn_return_any = true
+warn_unused_configs = true
+disallow_untyped_defs = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "container: tests that require a local Docker-compatible container runtime and prebuilt runner image",
+]
+norecursedirs = [
+    ".git",
+    ".venv",
+    "cache",
+    "data",
+    "experiments",
+    "histories",
+    "index_data",
+    "logs",
+    "output",
+    "PR_ISSUEs",
+    "repos",
+    "runs",
+    "temp",
+]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 88
+
+[tool.ruff.lint]
+select = [
+    "E",
+    "W",
+    "F",
+    "I",
+    "B",
+]
+ignore = ["E501"]
+
+[tool.black]
+line-length = 88
+target-version = ["py310"]
