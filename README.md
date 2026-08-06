@@ -25,12 +25,23 @@ Issue/PR、已提交的 Agent Task 和被当前任务实际使用的 commit 都�
 - OpenCode 1.18.14 或兼容版本
 - 推荐使用 [uv](https://docs.astral.sh/uv/)
 
-## 安装
+## 在 OpenCode 中安装和使用
+
+### 1. 安装 ReMeLoc CLI
+
+从 GitHub 安装当前版本：
 
 ```bash
-git clone git@github.com:han-517/remeloc-opencode-plugin.git
+git clone https://github.com/han-517/remeloc-opencode-plugin.git
 cd remeloc-opencode-plugin
 uv tool install .
+```
+
+私有仓库访问或已配置 GitHub SSH 时，也可以将 clone URL 换成
+`git@github.com:han-517/remeloc-opencode-plugin.git`。确认安装成功：
+
+```bash
+remeloc --help
 ```
 
 开发模式：
@@ -40,7 +51,7 @@ uv sync --extra dev
 uv run remeloc --help
 ```
 
-## 在项目中初始化
+### 2. 在业务仓库中 init
 
 进入需要使用 memory 的 Git 仓库：
 
@@ -49,7 +60,9 @@ cd /path/to/your/repository
 remeloc init
 ```
 
-交互式 init 可以选择：
+`init` 会询问要安装的组件。直接按 Enter 默认选择 `1,2,3,5`；其中第 3
+项会列出当前仓库可发现的 OpenCode 历史 session 和本地 capture，只有用户
+明确选中的 Agent Task 才会被转换为初始 memory：
 
 1. 构建 repository code graph；
 2. 建立 commit candidate index；
@@ -57,12 +70,73 @@ remeloc init
 4. 导入可获得的 Issue/PR evidence；
 5. 安装项目级 `.opencode/plugins/remeloc.ts`。
 
-非交互模式示例：
+如果第一次使用时没有可导入的 Agent Task，或希望先完成冷启动，可以使用：
 
 ```bash
 remeloc --repo . init \
   --components graph,commit-index,plugin \
   --non-interactive
+```
+
+需要在自动化中指定已完成且产生 commit 的 OpenCode session 时，可重复传入
+`--opencode-session`：
+
+```bash
+opencode session list --format json
+
+remeloc --repo . init \
+  --components graph,commit-index,agent-tasks,plugin \
+  --opencode-session ses_example_1 \
+  --opencode-session ses_example_2 \
+  --non-interactive
+```
+
+初始化后会产生：
+
+| 路径 | 作用 |
+| --- | --- |
+| `.remeloc/config.json` | 仓库指纹、组件和 Python worker 配置 |
+| `.remeloc/graph.pkl` | 当前 checkout 的代码图谱 |
+| `.remeloc/memory.sqlite3` | commit candidate index、两类 memory、证据和审计记录 |
+| `.opencode/plugins/remeloc.ts` | OpenCode 自动加载的项目级插件 |
+
+### 3. 从业务仓库启动 OpenCode
+
+保持当前目录为刚刚 init 的业务仓库：
+
+```bash
+opencode
+```
+
+OpenCode 会自动加载 `.opencode/plugins/remeloc.ts`，无需修改 OpenCode 源码或
+全局安装 npm 包。可以先让 agent 执行一个只读检查：
+
+```text
+调用 remeloc_memory_search 搜索当前任务，再用 remeloc_graph_search 检查一个具体代码符号；不要修改代码。
+```
+
+如果两个工具都能返回 JSON，项目级插件已成功加载。也可以在另一个终端检查
+ReMeLoc 本地状态：
+
+```bash
+remeloc --repo . status
+```
+
+### 4. 日常任务与 silent post-run
+
+正常向 OpenCode 描述工程任务即可。agent 可按需使用下述 4 个工具；任务完成并
+产生 commit 后，`session.idle` hook 会静默保存 Agent Task、patch、用过的证据和
+memory build audit。post-run 不发送新的用户/assistant 消息。
+
+更新插件版本后，重新安装 CLI 并只刷新业务仓库中的项目插件：
+
+```bash
+cd /path/to/remeloc-opencode-plugin
+git pull
+uv tool install --force .
+
+cd /path/to/your/repository
+remeloc --repo . init --components plugin --non-interactive
 ```
 
 ## OpenCode 工具
@@ -113,7 +187,14 @@ pnpm run typecheck
 
 `scripts/test_macos.sh` 会在临时 Git 仓库中执行完整 smoke test，包括 graph、commit lazy conversion invariant、插件安装和 OpenCode tool registry 验证。`scripts/fixtures/minimax_m3/` 提供 deny-by-default 的 MiniMax M3 实测配置。
 
-完整的 PyPA sampleproject 冷启动、M3 改码提交和 silent post-run 结果见 [macOS + OpenCode + MiniMax M3 端到端测试](docs/e2e-sampleproject-macos-minimax-m3.zh-CN.md)。
+PyPA sampleproject 的冷启动、M3 改码提交和 silent post-run 功能链路见
+[macOS + OpenCode + MiniMax M3 端到端测试](docs/e2e-sampleproject-macos-minimax-m3.zh-CN.md)；
+该 smoke test 只证明集成可运行，不评价 issue 解决率提升。
+
+真实 issue 的 paired A/B pilot 使用 SWE-bench Lite 中 3 个 pydicom issue：baseline
+与 ReMeLoc 均解决 `2/3`，本次没有观察到解决率提升。逐 issue patch、测试节点、
+memory 来源和 `5/10` 质量审计见
+[macOS + OpenCode + MiniMax M3 真实 Issue A/B 报告](docs/swebench-pydicom-ab-macos-minimax-m3.zh-CN.md)。
 
 更详细的边界、schema、Agent Task 分解和 hook 设计见 [中文工程设计](docs/opencode-plugin-design.zh-CN.md)。
 

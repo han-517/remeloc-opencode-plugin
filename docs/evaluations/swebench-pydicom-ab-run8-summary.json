@@ -1,0 +1,80 @@
+{
+  "schema_version": 1,
+  "run_id": "remeloc-swebench-pilot-20260806-run8",
+  "date": "2026-08-06",
+  "repository": "pydicom/pydicom",
+  "dataset": "SWE-bench/SWE-bench_Lite dev",
+  "model": "minimax-cn-coding-plan/MiniMax-M3",
+  "environment": {
+    "hardware": "MacBookPro18,3; Apple M1 Pro; 16 GB",
+    "os": "macOS 26.5.2",
+    "opencode": "1.18.14",
+    "python": "3.10.18",
+    "evaluator": "native macOS; exact FAIL_TO_PASS + PASS_TO_PASS"
+  },
+  "instances": [
+    {
+      "instance_id": "pydicom__pydicom-1139",
+      "issue": "https://github.com/pydicom/pydicom/issues/1103",
+      "base_commit": "b9fb05c177b685bf683f7f57b2d57374eb7d882d",
+      "fail_to_pass_count": 3,
+      "pass_to_pass_count": 38,
+      "baseline": {"resolved": false, "fail_to_pass_passed": 2, "pass_to_pass_passed": 38},
+      "remeloc": {"resolved": false, "fail_to_pass_passed": 2, "pass_to_pass_passed": 38}
+    },
+    {
+      "instance_id": "pydicom__pydicom-1256",
+      "issue": "https://github.com/pydicom/pydicom/issues/1254",
+      "base_commit": "49a3da4a3d9c24d7e8427a25048a1c7d5c4f7724",
+      "fail_to_pass_count": 1,
+      "pass_to_pass_count": 22,
+      "baseline": {"resolved": true, "fail_to_pass_passed": 1, "pass_to_pass_passed": 22},
+      "remeloc": {"resolved": true, "fail_to_pass_passed": 1, "pass_to_pass_passed": 22}
+    },
+    {
+      "instance_id": "pydicom__pydicom-1694",
+      "issue": "https://github.com/pydicom/pydicom/issues/1693",
+      "base_commit": "f8cf45b6c121e5a4bf4a43f71aba3bc64af3db9c",
+      "fail_to_pass_count": 1,
+      "pass_to_pass_count": 26,
+      "baseline": {"resolved": true, "fail_to_pass_passed": 1, "pass_to_pass_passed": 26},
+      "remeloc": {"resolved": true, "fail_to_pass_passed": 1, "pass_to_pass_passed": 26}
+    }
+  ],
+  "aggregate": {
+    "total": 3,
+    "baseline_solved": 2,
+    "baseline_rate": 0.6666666666666666,
+    "remeloc_solved": 2,
+    "remeloc_rate": 0.6666666666666666,
+    "absolute_rate_change": 0.0
+  },
+  "final_memory_bank": {
+    "historical_cases": 3,
+    "historical_memories": 1,
+    "structural_memories": 4,
+    "sources": {
+      "agent_tasks": 2,
+      "expanded_commits": 1
+    },
+    "historical_memory_keys": [
+      "07060da28ec955589c3be7c5:test:general"
+    ],
+    "structural_memory_ids": [
+      "structural:0da816978fdb619dcf32",
+      "structural:13e616d4c3508bca7eec",
+      "structural:304fdfcc0be5d82021a6",
+      "structural:ba9f85118e0bd610ebfd"
+    ],
+    "expanded_commit": "5ab9bb0a06fd8a1c7e75fbdda6f6b9093f65b8c6"
+  },
+  "memory_quality_rubric": {
+    "provenance_traceability": 2,
+    "semantic_classification": 0,
+    "structural_localization": 2,
+    "historical_actionability": 1,
+    "validation_lifecycle_safety": 0,
+    "total": 5,
+    "maximum": 10
+  }
+}
