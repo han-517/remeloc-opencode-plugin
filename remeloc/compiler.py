@@ -52,6 +52,12 @@ def classify_task(text: str) -> Tuple[str, str]:
     if task_type != "feature_request":
         return task_type, "general"
 
+    if re.search(
+        r"\b(?:implement|introduce|add|expose)\s+`?[a-z_][a-z0-9_]*\s*\(",
+        lowered,
+    ):
+        return task_type, "api_new"
+
     subtype_rules = [
         ("plugin_extension", ("plugin", "hook", "middleware", "extension point")),
         ("cli_command", ("subcommand", "cli command", "command-line command")),

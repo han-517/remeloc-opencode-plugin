@@ -124,7 +124,7 @@ def test_feature_classification_ignores_incidental_docs_and_tests() -> None:
         "Add tests and a short README usage example."
     )
 
-    assert classify_task(feature) == ("feature_request", "other_feature")
+    assert classify_task(feature) == ("feature_request", "api_new")
     assert classify_task("Update README with an example") == (
         "documentation",
         "general",
