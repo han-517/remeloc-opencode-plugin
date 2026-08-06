@@ -1,0 +1,12 @@
+{
+  "model": {
+    "providerID": "minimax-cn-coding-plan",
+    "modelID": "MiniMax-M3"
+  },
+  "parts": [
+    {
+      "type": "text",
+      "text": "Complete this repository task end to end. Before editing, call remeloc_memory_search for an add-many helper, call remeloc_graph_search with query add_one, then call remeloc_commit_search with query test simple. Select the most relevant returned commit and call remeloc_commit_expand with its exact SHA. Implement add_many(numbers) in src/sample/simple.py so it accepts any iterable and returns a new list with add_one applied once to each input value. Add clear type hints and a concise docstring. Extend tests/test_simple.py with empty, tuple, and generator cases. Add a short README usage example. Run exactly `uv run python -m unittest discover -s tests -v`. Inspect git diff and status. Stage exactly src/sample/simple.py, tests/test_simple.py, and README.md, then commit with message `Add add_many helper`. Do not stage .remeloc or .opencode. Do not stop until the commit succeeds. In the final response summarize the memory tools used, files changed, tests, and commit SHA."
+    }
+  ]
+}
