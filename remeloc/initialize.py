@@ -70,7 +70,7 @@ def initialize_repository(
     if "agent-tasks" in components:
         imports = []
         for path in agent_task_files:
-            imports.append(run_post_run(layout, path.resolve()))
+            imports.append(run_post_run(layout, path.resolve(), trust_selected=True))
         result["agent_tasks"] = imports
     if "issue-pr" in components:
         result["issue_pr"] = import_issue_pr_files(layout, issue_pr_files)
@@ -106,6 +106,7 @@ def import_issue_pr_files(
         for index, payload in enumerate(_read_records(path)):
             raw = dict(payload)
             raw["source_type"] = "issue_pr"
+            raw.setdefault("verification_status", "verified")
             raw.setdefault(
                 "case_id",
                 "issue_pr:"

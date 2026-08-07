@@ -14,7 +14,8 @@ Issue/PR、已提交的 Agent Task 和被当前任务实际使用的 commit 都�
 - 在工作仓库内执行交互式 `init`，选择 graph、commit index、Agent Task、Issue/PR 导入和 OpenCode plugin。
 - 从 OpenCode 已完成且产生 commit 的历史 session 中选择 Agent Task，并拆成多条经验。
 - init 时只索引 commit message、路径和元数据；不会提前把 commit 生成 memory。
-- 只有当前任务执行 `commit_search` 并进一步 `commit_expand` 后，commit 才有资格在 post-run 阶段转换为 memory。
+- 只有当前任务先通过 `remeloc_evidence_search` 找到 commit，再用 `remeloc_evidence_expand` 展开后，commit 才有资格在 post-run 阶段转换为 memory。
+- init 中由用户明确选择的已提交 Agent Task 标记为 `verified`；普通 post-run 先生成 `draft`，默认检索不会使用未确认的 draft。
 - `session.idle` hook 静默保存对话、tool trace、patch、commit 与 memory build audit，不创建额外对话。
 - SQLite WAL + FTS5 存储，支持幂等 post-run 和 evidence usage 状态追踪。
 
@@ -112,10 +113,10 @@ OpenCode 会自动加载 `.opencode/plugins/remeloc.ts`，无需修改 OpenCode 
 全局安装 npm 包。可以先让 agent 执行一个只读检查：
 
 ```text
-调用 remeloc_memory_search 搜索当前任务，再用 remeloc_graph_search 检查一个具体代码符号；不要修改代码。
+调用 remeloc_classify_task 分类当前任务，再调用 remeloc_memory_get；然后用 remeloc_graph_symbol_search 找到一个节点，并用 remeloc_graph_relation_search 展开该节点。不要修改代码。
 ```
 
-如果两个工具都能返回 JSON，项目级插件已成功加载。也可以在另一个终端检查
+如果四个工具都能返回 JSON，项目级插件已成功加载。也可以在另一个终端检查
 ReMeLoc 本地状态：
 
 ```bash
@@ -124,9 +125,10 @@ remeloc --repo . status
 
 ### 4. 日常任务与 silent post-run
 
-正常向 OpenCode 描述工程任务即可。agent 可按需使用下述 4 个工具；任务完成并
+正常向 OpenCode 描述工程任务即可。agent 可按需使用下述 6 个工具；任务完成并
 产生 commit 后，`session.idle` hook 会静默保存 Agent Task、patch、用过的证据和
-memory build audit。post-run 不发送新的用户/assistant 消息。
+memory build audit。post-run 不发送新的用户/assistant 消息。普通 post-run 结果先
+保持 `draft`；之后在一次 `init` 中明确选择该 Agent Task，可将它提升为默认可用的 verified memory。
 
 更新插件版本后，重新安装 CLI 并只刷新业务仓库中的项目插件：
 
@@ -143,10 +145,21 @@ remeloc --repo . init --components plugin --non-interactive
 
 | 工具 | 行为 |
 | --- | --- |
-| `remeloc_graph_search` | 搜索代码图谱，并返回节点关联的 Structural Memory |
-| `remeloc_memory_search` | 检索 Historical Memory 和 evidence cases |
-| `remeloc_commit_search` | 搜索 commit message/path，只记录 retrieved，不生成 memory |
-| `remeloc_commit_expand` | 读取选定 commit 的完整 patch，标记为 expanded，转换仍延迟到 post-run |
+| `remeloc_classify_task` | 显式返回论文任务 taxonomy 中的 `task_type/subtype` |
+| `remeloc_memory_get` | 按分类获取一条编译后的 Historical Memory；默认只返回 verified memory |
+| `remeloc_evidence_search` | 统一搜索 Issue/PR、Agent Task 和 commit 的 compact evidence；不返回完整 patch |
+| `remeloc_evidence_expand` | 展开一条已选 evidence；commit 只标记为已使用，转换延迟到 post-run |
+| `remeloc_graph_symbol_search` | 只查找候选文件/类/函数节点，不展开关系树 |
+| `remeloc_graph_relation_search` | 对精确节点做有深度、子节点数和字符预算的关系展开，并返回 Structural Memory |
+
+论文中的源码读取能力由 OpenCode 原生 `Read` 工具承担，不再复制为插件工具。工程版将
+历史 evidence 的 compact search 与 patch expansion 分开，因此在仍保持 6 个工具的同时，
+避免一次调用混入 Historical Memory、raw patch 和超大图谱关系输出。推荐调用顺序是：
+
+```text
+classify_task → memory_get →（需要时）evidence_search → evidence_expand
+                              ↘ graph_symbol_search → graph_relation_search → Read
+```
 
 ## Memory 生命周期
 
@@ -168,9 +181,12 @@ flowchart LR
 
 ```bash
 remeloc --repo . status
-remeloc --repo . graph-search --query ServiceClass
-remeloc --repo . memory-search --query "add retry policy"
-remeloc --repo . commit-search --query retry --session-id manual-check
+remeloc --repo . classify-task --task "add retry policy"
+remeloc --repo . memory-get --task-type feature_request --subtype api_parameter
+remeloc --repo . evidence-search --query retry --session-id manual-check
+remeloc --repo . evidence-expand --evidence-id commit:<sha> --session-id manual-check
+remeloc --repo . graph-symbol-search --query ServiceClass
+remeloc --repo . graph-relation-search --node-id path/to/service.py:ServiceClass
 ```
 
 ## 验证

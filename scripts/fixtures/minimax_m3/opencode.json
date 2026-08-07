@@ -2,7 +2,11 @@
   "$schema": "https://opencode.ai/config.json",
   "permission": {
     "*": "deny",
-    "remeloc_graph_search": "allow",
-    "remeloc_commit_search": "allow"
+    "remeloc_classify_task": "allow",
+    "remeloc_memory_get": "allow",
+    "remeloc_evidence_search": "allow",
+    "remeloc_evidence_expand": "allow",
+    "remeloc_graph_symbol_search": "allow",
+    "remeloc_graph_relation_search": "allow"
   }
 }

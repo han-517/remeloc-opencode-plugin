@@ -6,7 +6,7 @@
   "parts": [
     {
       "type": "text",
-      "text": "You must call remeloc_graph_search with query greet, then call remeloc_commit_search with query greeting. Do not modify files. Report the returned graph node and commit SHA."
+      "text": "Do not modify files. Use the restored ReMeLoc workflow: classify `Fix incorrect greeting behavior`; call memory_get with the returned type/subtype; search commit evidence for `greeting`; expand the relevant returned evidence ID; search graph symbols for `greet`; then expand the exact returned node with graph_relation_search. Report every tool result, graph node, and commit SHA."
     }
   ]
 }

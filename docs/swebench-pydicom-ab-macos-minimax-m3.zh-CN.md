@@ -1,5 +1,7 @@
 # ReMeLoc × OpenCode × MiniMax M3 真实 Issue A/B 试验
 
+> 历史记录：本报告运行于 2026-08-06 的 legacy 四工具构建；当前版本已恢复为 README 所列六工具。下文保留当时真实调用与结果，不做追溯改写。
+
 > 试验日期：2026-08-06
 >
 > 正式计分 run：`remeloc-swebench-pilot-20260806-run8`

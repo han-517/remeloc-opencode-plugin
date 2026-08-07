@@ -33,6 +33,7 @@ class HistoricalCase:
     source_session_id: Optional[str] = None
     source_episode_id: Optional[str] = None
     evidence_quality: float = 0.0
+    verification_status: str = "draft"
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
