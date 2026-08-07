@@ -219,87 +219,139 @@ export const ReMeLocPlugin: Plugin = async ({ client, worktree }) => {
 
   return {
     tool: {
-      remeloc_graph_search: tool({
+      remeloc_classify_task: tool({
         description:
-          "Search the repository code graph and return relations plus Structural Memory attached to matching nodes.",
+          "Classify the current task with ReMeLoc's paper-compatible task type and subtype taxonomy.",
         args: {
-          query: tool.schema.string().describe("File, class, function, or method"),
-          maxDepth: tool.schema.number().min(0).max(4).optional(),
-          limit: tool.schema.number().min(1).max(10).optional(),
+          task: tool.schema.string().describe("The engineering task, preferably without evaluator boilerplate"),
         },
         async execute(args) {
           return parseToolResult(
             runReMeLoc(worktree, [
-              "graph-search",
-              "--query",
-              args.query,
-              "--max-depth",
-              String(args.maxDepth ?? 2),
-              "--limit",
-              String(args.limit ?? 5),
+              "classify-task",
+              "--task",
+              args.task,
             ]),
           )
         },
       }),
-      remeloc_memory_search: tool({
+      remeloc_memory_get: tool({
         description:
-          "Retrieve paper-compatible Historical Memory and its issue/PR, Agent Task, or used-commit evidence.",
+          "Retrieve one compiled Historical Memory after task classification. Raw evidence and patches are intentionally separate.",
         args: {
-          query: tool.schema.string().describe("Current engineering task or localization query"),
-          taskType: tool.schema.string().optional(),
-          subtype: tool.schema.string().optional(),
-          limit: tool.schema.number().min(1).max(20).optional(),
+          taskType: tool.schema.string().describe("Normalized task_type from remeloc_classify_task"),
+          subtype: tool.schema.string().describe("Normalized subtype from remeloc_classify_task"),
+          includeDrafts: tool.schema.boolean().optional(),
         },
         async execute(args) {
           const commandArgs = [
-            "memory-search",
+            "memory-get",
+            "--task-type",
+            args.taskType,
+            "--subtype",
+            args.subtype,
+          ]
+          if (args.includeDrafts) commandArgs.push("--include-drafts")
+          return parseToolResult(runReMeLoc(worktree, commandArgs))
+        },
+      }),
+      remeloc_evidence_search: tool({
+        description:
+          "Search compact issue/PR, verified Agent Task, and lazy commit evidence. Full patches are not returned.",
+        args: {
+          query: tool.schema.string().describe("Current task or historical change to search for"),
+          sourceTypes: tool.schema.string().optional().describe("Comma-separated: issue_pr,agent_task,commit"),
+          taskType: tool.schema.string().optional(),
+          subtype: tool.schema.string().optional(),
+          limit: tool.schema.number().min(1).max(20).optional(),
+          includeDrafts: tool.schema.boolean().optional(),
+        },
+        async execute(args, context) {
+          const commandArgs = [
+            "evidence-search",
             "--query",
             args.query,
+            "--session-id",
+            context.sessionID,
+            "--sources",
+            args.sourceTypes ?? "issue_pr,agent_task,commit",
             "--limit",
             String(args.limit ?? 8),
           ]
           if (args.taskType) commandArgs.push("--task-type", args.taskType)
           if (args.subtype) commandArgs.push("--subtype", args.subtype)
+          if (args.includeDrafts) commandArgs.push("--include-drafts")
           return parseToolResult(runReMeLoc(worktree, commandArgs))
         },
       }),
-      remeloc_commit_search: tool({
+      remeloc_evidence_expand: tool({
         description:
-          "Search commit messages and touched paths. This returns candidates only and never creates memory.",
+          "Expand one selected evidence_id with a bounded patch and mark it used. A commit becomes memory only during silent post-run.",
         args: {
-          query: tool.schema.string().describe("Task or historical change to search for"),
-          limit: tool.schema.number().min(1).max(20).optional(),
+          evidenceID: tool.schema.string().describe("Evidence ID returned by remeloc_evidence_search"),
+          maxChars: tool.schema.number().min(2000).max(200000).optional(),
         },
         async execute(args, context) {
           return parseToolResult(
             runReMeLoc(worktree, [
-              "commit-search",
-              "--query",
-              args.query,
+              "evidence-expand",
+              "--evidence-id",
+              args.evidenceID,
               "--session-id",
               context.sessionID,
-              "--limit",
-              String(args.limit ?? 8),
+              "--max-chars",
+              String(args.maxChars ?? 60000),
             ]),
           )
         },
       }),
-      remeloc_commit_expand: tool({
+      remeloc_graph_symbol_search: tool({
         description:
-          "Read the full patch of a relevant commit candidate and mark it as used by the current task. Conversion to memory remains deferred to post-run.",
+          "Search repository graph symbols and files. Returns candidate node IDs only, without relation-tree expansion.",
         args: {
-          sha: tool.schema.string().describe("Full or unique abbreviated commit SHA"),
+          query: tool.schema.string().describe("File, class, function, or method"),
+          limit: tool.schema.number().min(1).max(20).optional(),
+          includeDrafts: tool.schema.boolean().optional(),
         },
-        async execute(args, context) {
-          return parseToolResult(
-            runReMeLoc(worktree, [
-              "commit-expand",
-              "--sha",
-              args.sha,
-              "--session-id",
-              context.sessionID,
-            ]),
-          )
+        async execute(args) {
+          const commandArgs = [
+            "graph-symbol-search",
+            "--query",
+            args.query,
+            "--limit",
+            String(args.limit ?? 8),
+          ]
+          if (args.includeDrafts) commandArgs.push("--include-drafts")
+          return parseToolResult(runReMeLoc(worktree, commandArgs))
+        },
+      }),
+      remeloc_graph_relation_search: tool({
+        description:
+          "Expand one exact graph node into a bounded relation tree and return attached Structural Memory. Use OpenCode Read for source text.",
+        args: {
+          nodeID: tool.schema.string().describe("Exact node_id from remeloc_graph_symbol_search"),
+          maxDepth: tool.schema.number().min(0).max(3).optional(),
+          maxChildren: tool.schema.number().min(1).max(20).optional(),
+          relations: tool.schema.string().optional().describe("Comma-separated relation names"),
+          maxChars: tool.schema.number().min(2000).max(50000).optional(),
+          includeDrafts: tool.schema.boolean().optional(),
+        },
+        async execute(args) {
+          const commandArgs = [
+            "graph-relation-search",
+            "--node-id",
+            args.nodeID,
+            "--max-depth",
+            String(args.maxDepth ?? 2),
+            "--max-children",
+            String(args.maxChildren ?? 8),
+            "--relations",
+            args.relations ?? "invokes,invoked,contains,contained,imports",
+            "--max-chars",
+            String(args.maxChars ?? 20000),
+          ]
+          if (args.includeDrafts) commandArgs.push("--include-drafts")
+          return parseToolResult(runReMeLoc(worktree, commandArgs))
         },
       }),
     },

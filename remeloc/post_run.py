@@ -37,7 +37,9 @@ def _write_log(
     return path
 
 
-def run_post_run(layout: RepoLayout, session_file: Path) -> Dict[str, Any]:
+def run_post_run(
+    layout: RepoLayout, session_file: Path, *, trust_selected: bool = False
+) -> Dict[str, Any]:
     """Learn without creating an OpenCode message or child conversation."""
 
     config = read_config(layout)
@@ -53,9 +55,10 @@ def run_post_run(layout: RepoLayout, session_file: Path) -> Dict[str, Any]:
     current_head = _capture_value(session_file, "current_head") or (
         task.commit_shas[-1] if task.commit_shas else source_hash[:12]
     )
-    run_seed = f"{task.session_id}:{current_head}:{source_hash}"
+    lifecycle = "verified" if trust_selected else "draft"
+    run_seed = f"{lifecycle}:{task.session_id}:{current_head}:{source_hash}"
     run_id = hashlib.sha256(run_seed.encode("utf-8")).hexdigest()[:20]
-    idempotency_key = f"post_run:{task.session_id}:{current_head}"
+    idempotency_key = f"post_run:{lifecycle}:{task.session_id}:{current_head}"
     started_at = _now()
 
     if store.get_metadata(idempotency_key):
@@ -90,6 +93,7 @@ def run_post_run(layout: RepoLayout, session_file: Path) -> Dict[str, Any]:
         },
         "skipped": [],
         "error": "",
+        "verification_status": lifecycle,
     }
     if not eligible:
         log["status"] = "skipped"
@@ -117,7 +121,7 @@ def run_post_run(layout: RepoLayout, session_file: Path) -> Dict[str, Any]:
         )
         remaining = max_structural
         for episode in episodes:
-            case = episode_to_case(episode)
+            case = episode_to_case(episode, verification_status=lifecycle)
             built = compile_case(
                 store=store,
                 case=case,
@@ -163,6 +167,7 @@ def run_post_run(layout: RepoLayout, session_file: Path) -> Dict[str, Any]:
                 task_text=task_text,
                 task_type=task_type,
                 subtype=subtype,
+                verification_status=lifecycle,
             )
             built = compile_case(
                 store=store,

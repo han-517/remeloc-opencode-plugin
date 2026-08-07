@@ -50,31 +50,37 @@ uv run remeloc --repo "$TMP_REPO" status >/dev/null
 
 HEAD_SHA="$(git -C "$TMP_REPO" rev-parse HEAD)"
 SESSION_ID="remeloc-macos-smoke"
-GRAPH_JSON="$(uv run remeloc --repo "$TMP_REPO" graph-search --query hello)"
-COMMIT_JSON="$(uv run remeloc --repo "$TMP_REPO" commit-search --query initial --session-id "$SESSION_ID")"
-EXPAND_JSON="$(uv run remeloc --repo "$TMP_REPO" commit-expand --sha "$HEAD_SHA" --session-id "$SESSION_ID")"
-MEMORY_JSON="$(uv run remeloc --repo "$TMP_REPO" memory-search --query hello)"
-python3 - "$GRAPH_JSON" "$COMMIT_JSON" "$EXPAND_JSON" "$MEMORY_JSON" "$HEAD_SHA" <<'PY'
+CLASSIFY_JSON="$(uv run remeloc --repo "$TMP_REPO" classify-task --task 'Fix incorrect hello behavior')"
+MEMORY_JSON="$(uv run remeloc --repo "$TMP_REPO" memory-get --task-type bug_fix --subtype general)"
+EVIDENCE_JSON="$(uv run remeloc --repo "$TMP_REPO" evidence-search --query initial --sources commit --session-id "$SESSION_ID")"
+EXPAND_JSON="$(uv run remeloc --repo "$TMP_REPO" evidence-expand --evidence-id "commit:$HEAD_SHA" --session-id "$SESSION_ID")"
+SYMBOL_JSON="$(uv run remeloc --repo "$TMP_REPO" graph-symbol-search --query hello)"
+RELATION_JSON="$(uv run remeloc --repo "$TMP_REPO" graph-relation-search --node-id app.py:hello --max-children 2)"
+python3 - "$CLASSIFY_JSON" "$MEMORY_JSON" "$EVIDENCE_JSON" "$EXPAND_JSON" "$SYMBOL_JSON" "$RELATION_JSON" "$HEAD_SHA" <<'PY'
 import json
 import sys
 
-graph, commit_search, commit_expand, memory_search = map(json.loads, sys.argv[1:5])
-head = sys.argv[5]
+classify, memory, evidence, expand, symbols, relations = map(json.loads, sys.argv[1:7])
+head = sys.argv[7]
 
-if not graph["matches"]:
-    raise SystemExit("graph-search returned no match for the test function")
-if not any(item["sha"] == head for item in commit_search["candidates"]):
-    raise SystemExit("commit-search did not return the indexed HEAD commit")
-if commit_search["memory_created"] is not False:
-    raise SystemExit("commit-search generated memory eagerly")
-if commit_expand.get("ok") is not True or commit_expand["candidate"]["sha"] != head:
-    raise SystemExit("commit-expand did not load the selected commit")
-if "initial app" not in commit_expand["patch"]:
-    raise SystemExit("commit-expand did not return the full commit patch")
-if commit_expand["memory_created"] is not False:
-    raise SystemExit("commit-expand generated memory before post-run")
-if memory_search["historical_memories"] or memory_search["evidence_cases"]:
-    raise SystemExit("init/search unexpectedly generated historical memory")
+if classify["task_type"] != "bug_fix":
+    raise SystemExit("classify-task returned the wrong task type")
+if memory["found"] or memory["historical_memory"] is not None:
+    raise SystemExit("cold init unexpectedly generated historical memory")
+if not any(item["evidence_id"] == f"commit:{head}" for item in evidence["results"]):
+    raise SystemExit("evidence-search did not return the indexed HEAD commit")
+if evidence["patches_included"] is not False:
+    raise SystemExit("evidence-search returned a patch eagerly")
+if expand.get("ok") is not True or expand["evidence"]["candidate"]["sha"] != head:
+    raise SystemExit("evidence-expand did not load the selected commit")
+if "initial app" not in expand["patch"]:
+    raise SystemExit("evidence-expand did not return the commit patch")
+if expand["memory_created"] is not False:
+    raise SystemExit("evidence-expand generated memory before post-run")
+if not symbols["matches"] or symbols["relations_included"] is not False:
+    raise SystemExit("graph-symbol-search did not return a compact node candidate")
+if relations.get("ok") is not True or relations["node_id"] != "app.py:hello":
+    raise SystemExit("graph-relation-search did not expand the selected node")
 PY
 
 PORT="$(python3 -c 'import socket; sock = socket.socket(); sock.bind(("127.0.0.1", 0)); print(sock.getsockname()[1]); sock.close()')"
@@ -113,10 +119,12 @@ import sys
 
 actual = set(json.load(sys.stdin))
 expected = {
-    "remeloc_graph_search",
-    "remeloc_memory_search",
-    "remeloc_commit_search",
-    "remeloc_commit_expand",
+    "remeloc_classify_task",
+    "remeloc_memory_get",
+    "remeloc_evidence_search",
+    "remeloc_evidence_expand",
+    "remeloc_graph_symbol_search",
+    "remeloc_graph_relation_search",
 }
 missing = sorted(expected - actual)
 if missing:

@@ -23,7 +23,7 @@ def utc_now() -> str:
 
 
 def classify_task(text: str) -> Tuple[str, str]:
-    """Conservative engineering fallback for the paper taxonomy."""
+    """Classify the task intent without letting evaluator boilerplate dominate."""
 
     lowered = text.lower()
     feature_action = bool(
@@ -37,10 +37,10 @@ def classify_task(text: str) -> Tuple[str, str]:
     top_rules = [
         ("security", ("security", "vulnerability", "cve", "permission leak")),
         ("performance", ("performance", "faster", "latency", "memory usage")),
-        ("documentation", ("documentation", "readme", "docs", "example")),
-        ("test", ("test only", "add tests", "test coverage")),
         ("refactor", ("refactor", "cleanup", "restructure")),
         ("bug_fix", ("fix", "bug", "regression", "incorrect", "crash", "error")),
+        ("documentation", ("documentation", "readme", "docs", "example")),
+        ("test", ("test only", "add tests", "test coverage")),
     ]
     task_type = "feature_request"
     for label, terms in top_rules:
@@ -77,15 +77,15 @@ def classify_task(text: str) -> Tuple[str, str]:
     return task_type, "other_feature"
 
 
-def episode_to_case(episode: TaskEpisode) -> HistoricalCase:
+def episode_to_case(
+    episode: TaskEpisode, *, verification_status: str = "draft"
+) -> HistoricalCase:
     task_type, subtype = classify_task(episode.task_text)
     episode.task_type = task_type
     episode.subtype = subtype
-    quality = (
-        0.95
-        if episode.commit_shas and not episode.validation.get("has_error")
-        else 0.65
-    )
+    quality = 0.95 if verification_status == "verified" else 0.75
+    if not episode.commit_shas or episode.validation.get("has_error"):
+        quality = min(quality, 0.65)
     return HistoricalCase(
         case_id=f"agent_task:{episode.episode_id}",
         source_type="agent_task",
@@ -103,6 +103,7 @@ def episode_to_case(episode: TaskEpisode) -> HistoricalCase:
         source_session_id=episode.source_session_id,
         source_episode_id=episode.episode_id,
         evidence_quality=quality,
+        verification_status=verification_status,
     )
 
 
@@ -137,15 +138,24 @@ def compile_case(
         for found in (store.get_historical_case(case_id) for case_id in evidence_ids)
         if found is not None
     ]
+    verified_evidence = [
+        item for item in evidence if item.verification_status == "verified"
+    ]
+    memory_status = "verified" if verified_evidence else "draft"
+    rendered_evidence = verified_evidence or evidence
     memory = HistoricalMemory(
         repo_fingerprint=case.repo_fingerprint,
         task_type=case.task_type,
         subtype=case.subtype,
         content=render_historical_memory(
-            case.repo_fingerprint, case.task_type, case.subtype, evidence
+            case.repo_fingerprint,
+            case.task_type,
+            case.subtype,
+            rendered_evidence,
+            status=memory_status,
         ),
         evidence_case_ids=evidence_ids,
-        status="draft",
+        status=memory_status,
         last_updated=utc_now(),
     )
     store.upsert_historical_memory(memory)
@@ -171,6 +181,8 @@ def render_historical_memory(
     task_type: str,
     subtype: str,
     cases: Sequence[HistoricalCase],
+    *,
+    status: str = "draft",
 ) -> str:
     """Render the original Task Experience Note sections from mixed evidence."""
 
@@ -216,7 +228,7 @@ def render_historical_memory(
 repo: {repo_fingerprint}
 task_type: {task_type}
 subtype: {subtype}
-status: draft
+status: {status}
 last_updated: {utc_now()[:10]}
 ---
 

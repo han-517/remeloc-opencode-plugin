@@ -13,7 +13,14 @@ from remeloc.agent_tasks import discover_opencode_sessions, export_opencode_sess
 from remeloc.initialize import VALID_COMPONENTS, initialize_repository
 from remeloc.post_run import run_post_run
 from remeloc.repository import ReMeLocError, RepoLayout, find_repo_root, read_config
-from remeloc.retrieval import commit_expand, commit_search, graph_search, memory_search
+from remeloc.retrieval import (
+    classify_task_details,
+    evidence_expand,
+    evidence_search,
+    graph_relation_search,
+    graph_symbol_search,
+    memory_get,
+)
 
 DEFAULT_COMPONENTS = ["graph", "commit-index", "agent-tasks", "plugin"]
 
@@ -36,25 +43,43 @@ def _parser() -> argparse.ArgumentParser:
     init.add_argument("--issue-pr-file", action="append", type=Path, default=[])
     init.add_argument("--commit-limit", type=int, default=5000)
 
-    graph = sub.add_parser("graph-search")
-    graph.add_argument("--query", required=True)
-    graph.add_argument("--max-depth", type=int, default=2)
-    graph.add_argument("--limit", type=int, default=5)
+    classify = sub.add_parser("classify-task")
+    classify.add_argument("--task", required=True)
 
-    memory = sub.add_parser("memory-search")
-    memory.add_argument("--query", required=True)
-    memory.add_argument("--task-type")
-    memory.add_argument("--subtype")
-    memory.add_argument("--limit", type=int, default=8)
+    memory = sub.add_parser("memory-get")
+    memory.add_argument("--task-type", required=True)
+    memory.add_argument("--subtype", required=True)
+    memory.add_argument("--include-drafts", action="store_true")
 
-    commits = sub.add_parser("commit-search")
-    commits.add_argument("--query", required=True)
-    commits.add_argument("--session-id", required=True)
-    commits.add_argument("--limit", type=int, default=8)
+    evidence = sub.add_parser("evidence-search")
+    evidence.add_argument("--query", required=True)
+    evidence.add_argument("--session-id", required=True)
+    evidence.add_argument("--sources", default="issue_pr,agent_task,commit")
+    evidence.add_argument("--task-type")
+    evidence.add_argument("--subtype")
+    evidence.add_argument("--limit", type=int, default=8)
+    evidence.add_argument("--include-drafts", action="store_true")
 
-    expand = sub.add_parser("commit-expand")
-    expand.add_argument("--sha", required=True)
+    expand = sub.add_parser("evidence-expand")
+    expand.add_argument("--evidence-id", required=True)
     expand.add_argument("--session-id", required=True)
+    expand.add_argument("--max-chars", type=int, default=60000)
+
+    symbol = sub.add_parser("graph-symbol-search")
+    symbol.add_argument("--query", required=True)
+    symbol.add_argument("--limit", type=int, default=8)
+    symbol.add_argument("--include-drafts", action="store_true")
+
+    relation = sub.add_parser("graph-relation-search")
+    relation.add_argument("--node-id", required=True)
+    relation.add_argument("--max-depth", type=int, default=2)
+    relation.add_argument("--max-children", type=int, default=8)
+    relation.add_argument(
+        "--relations",
+        default="invokes,invoked,contains,contained,imports",
+    )
+    relation.add_argument("--max-chars", type=int, default=20000)
+    relation.add_argument("--include-drafts", action="store_true")
 
     post = sub.add_parser("post-run")
     post.add_argument("--session-file", required=True, type=Path)
@@ -198,22 +223,54 @@ def run(arguments: Sequence[str] = ()) -> Dict[str, Any]:
     layout = _layout(args.repo or Path.cwd())
     if args.command == "init":
         return _run_init(args, layout)
-    if args.command == "graph-search":
-        return graph_search(
-            layout, args.query, max_depth=args.max_depth, max_results=args.limit
+    if args.command == "classify-task":
+        return classify_task_details(args.task)
+    if args.command == "memory-get":
+        return memory_get(
+            layout,
+            args.task_type,
+            args.subtype,
+            include_drafts=args.include_drafts,
         )
-    if args.command == "memory-search":
-        return memory_search(
+    if args.command == "evidence-search":
+        return evidence_search(
             layout,
             args.query,
+            args.session_id,
+            source_types=[
+                item.strip() for item in args.sources.split(",") if item.strip()
+            ],
             task_type=args.task_type,
             subtype=args.subtype,
             limit=args.limit,
+            include_drafts=args.include_drafts,
         )
-    if args.command == "commit-search":
-        return commit_search(layout, args.query, args.session_id, limit=args.limit)
-    if args.command == "commit-expand":
-        return commit_expand(layout, args.sha, args.session_id)
+    if args.command == "evidence-expand":
+        return evidence_expand(
+            layout,
+            args.evidence_id,
+            args.session_id,
+            max_chars=args.max_chars,
+        )
+    if args.command == "graph-symbol-search":
+        return graph_symbol_search(
+            layout,
+            args.query,
+            limit=args.limit,
+            include_drafts=args.include_drafts,
+        )
+    if args.command == "graph-relation-search":
+        return graph_relation_search(
+            layout,
+            args.node_id,
+            max_depth=args.max_depth,
+            max_children=args.max_children,
+            relations=[
+                item.strip() for item in args.relations.split(",") if item.strip()
+            ],
+            max_chars=args.max_chars,
+            include_drafts=args.include_drafts,
+        )
     if args.command == "post-run":
         return run_post_run(layout, args.session_file.resolve())
     if args.command == "status":

@@ -78,6 +78,7 @@ def commit_to_case(
     task_text: str,
     task_type: str = "feature_request",
     subtype: str = "general",
+    verification_status: str = "draft",
 ) -> HistoricalCase:
     """Convert an actually-used commit to paper-compatible case evidence."""
 
@@ -99,5 +100,6 @@ def commit_to_case(
         patch=patch,
         commit_shas=[sha],
         source_session_id=session_id,
-        evidence_quality=0.8,
+        evidence_quality=0.9 if verification_status == "verified" else 0.75,
+        verification_status=verification_status,
     )

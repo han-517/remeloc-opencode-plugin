@@ -319,11 +319,13 @@ def build_prompt(row: dict[str, Any], metadata: dict[str, str], treatment: bool)
     memory_instruction = ""
     if treatment:
         memory_instruction = """
-Before editing, use all four ReMeLoc capabilities deliberately:
-1. Call remeloc_memory_search with the issue as the query.
-2. Call remeloc_graph_search using a concrete file/class/function from your localization.
-3. Call remeloc_commit_search with a concise query for similar prior changes.
-4. If a returned commit is relevant, call remeloc_commit_expand with its exact SHA; if none is relevant, say so and do not expand an unrelated commit.
+Before editing, use the restored ReMeLoc workflow deliberately:
+1. Call remeloc_classify_task with the issue, then pass its taskType/subtype to remeloc_memory_get.
+2. If the compiled memory is absent or needs evidence, call remeloc_evidence_search with the issue and a concise historical query.
+3. If a returned issue/PR, Agent Task, or commit is relevant, call remeloc_evidence_expand with its exact evidenceID; do not expand unrelated evidence.
+4. Call remeloc_graph_symbol_search using a concrete file/class/function from your localization.
+5. Select an exact nodeID and call remeloc_graph_relation_search before editing.
+6. Use OpenCode Read to verify the current source at that node.
 Treat memory as evidence, not as an answer, and verify it against the current checkout.
 """
     return f"""Resolve the following real GitHub issue in this checkout.
@@ -392,10 +394,12 @@ def run_agent(
         tools = unwrap(api(base_url, "GET", "/experimental/tool/ids", directory=repo))
         write_json(artifact_dir / "tool-ids.json", tools)
         expected = {
-            "remeloc_graph_search",
-            "remeloc_memory_search",
-            "remeloc_commit_search",
-            "remeloc_commit_expand",
+            "remeloc_classify_task",
+            "remeloc_memory_get",
+            "remeloc_evidence_search",
+            "remeloc_evidence_expand",
+            "remeloc_graph_symbol_search",
+            "remeloc_graph_relation_search",
         }
         present = expected.intersection(set(tools))
         if treatment and present != expected:

@@ -132,20 +132,31 @@ stateDiagram-v2
     applied --> eligible
 ```
 
-当前 MVP 中 `commit_expand` 已表示 agent 判断候选相关并读取了完整 patch，因此 `expanded` 即进入 post-run 候选集；仅仅被 `commit_search` 返回的 `retrieved` commit 永远不会转换。
+工程接口中这两个动作由 `remeloc_evidence_search` 和 `remeloc_evidence_expand` 统一承载。`expanded` 表示 agent 判断候选相关并读取了 patch，因此进入 post-run 候选集；仅被 search 返回的 `retrieved` commit 永远不会转换。
 
 在 `session.idle` 后，只有本次任务产生了新 commit，且 used commit 仍存在于候选索引时，才读取完整 patch 并归一化成 `source_type=commit` 的 HistoricalCase。这样与论文的 Issue/PR 路径一致：先检索轻量描述，当前任务实际使用时再读取 ground-truth patch，最后进入经验学习。
 
 ## 6. OpenCode 集成
 
-项目级插件提供四个 custom tools：
+项目级插件恢复为六个职责单一的 custom tools：
 
 | Tool | 行为 |
 |---|---|
-| `remeloc_graph_search` | 搜索图谱关系，并返回节点上的 Structural Memory |
-| `remeloc_memory_search` | 返回 Historical Memory 及其混合 evidence cases |
-| `remeloc_commit_search` | 搜索 commit metadata；只记录 `retrieved` |
-| `remeloc_commit_expand` | 读取相关 commit 完整 patch；记录 `expanded`，不立即生成 memory |
+| `remeloc_classify_task` | 输出论文 taxonomy 的 `task_type/subtype` |
+| `remeloc_memory_get` | 只返回编译后的 Historical Memory，默认排除 draft |
+| `remeloc_evidence_search` | 对 Issue/PR、Agent Task、commit 做统一 compact search，不携带完整 patch |
+| `remeloc_evidence_expand` | 展开一条选中的 evidence；commit 记录 `expanded` 但不立即生成 memory |
+| `remeloc_graph_symbol_search` | 查找候选 graph node，不展开关系 |
+| `remeloc_graph_relation_search` | 对精确 node 做有界关系展开，并附加 Structural Memory |
+
+它们对应论文中的“任务分类、经验获取、历史证据搜索、符号搜索、关系搜索”职责。
+论文的 `graph_node_source` 在 OpenCode 中由原生 `Read` 直接承担；工程版把历史搜索
+拆成 compact search 与 explicit expand，补回了这个工具位。这个替换不改变论文的两类
+memory，只避免重复实现文件读取，并确保 raw patch 不与 Historical Memory 混在一次返回中。
+
+图谱检索采用两阶段协议。symbol search 仅返回可选择的 node ID；relation search 必须
+使用精确 ID，并限制 `max_depth <= 3`、每种关系的 `max_children <= 20` 和总字符预算
+`<= 50000`。这解决了合并工具在高扇出节点上产生数十万字符、被 OpenCode 截断的问题。
 
 插件使用官方 `session.created`、`message.updated`、`session.diff`、`tool.execute.after` 和 `session.idle`。在创建 session 时记录 baseline HEAD；在 idle 时只有 HEAD 前移才导出对话、tool trace、`baseline..HEAD` patch 和 commit 列表。
 
@@ -157,7 +168,10 @@ Post-run 不调用 `client.session.prompt()`，也不创建 child session，所�
 - 哪些输入被跳过以及原因；
 - 错误与开始/结束时间。
 
-幂等键为 `session_id + current_head + capture_hash`。`session.idle` 重复触发不会重复学习；Structural Memory 还使用 `repo + owner_node + content_hash` 去重。
+幂等键包含 `lifecycle + session_id + current_head`，run ID 还包含 capture hash。
+普通 idle post-run 写入 `draft`；用户在 init 中明确选中的已提交 Agent Task 写入
+`verified`，因此同一 capture 可以被显式提升一次，但同一 lifecycle 的重复触发不会重复学习。
+Structural Memory 仍使用 `repo + owner_node + content_hash` 去重。
 
 OpenCode 官方文档依据：
 
@@ -188,7 +202,8 @@ OpenCode 官方文档依据：
 
 - 所有数据默认 repository-local，不上传对话或 patch；
 - Init 必须显式选择 Agent Task，不扫描后自动全量学习；
-- 经验始终标记为 draft，当前代码是事实来源；
+- 普通 post-run 经验先标记为 draft，默认 retrieval 不返回；用户在 init 明确选择后才进入 verified；
+- 即使是 verified memory，当前代码仍是事实来源；
 - commit message 只用于召回，不作为足够证据；
 - post-run 失败只记日志，不阻断或修改当前提交；
 - 后续如接入 LLM 分解器，应要求输出引用已有 message ID/hunk ID，并以当前确定性分解器作为 validator，而不是让模型自由总结整段会话。
