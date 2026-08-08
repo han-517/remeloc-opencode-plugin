@@ -102,7 +102,26 @@ async function parseToolResult(
 
 export const ReMeLocPlugin: Plugin = async ({ client, worktree }) => {
   const states = new Map<string, SessionState>()
+  const graphUpdateConfig = (() => {
+    try {
+      const config = JSON.parse(
+        readFileSync(path.join(worktree, ".remeloc", "config.json"), "utf8"),
+      ) as Record<string, any>
+      return config.graph_update ?? {}
+    } catch {
+      return {}
+    }
+  })()
+  const graphDebounceMs = Math.max(
+    50,
+    Number(graphUpdateConfig.debounce_ms) || 750,
+  )
 
+  const pendingGraphFiles = new Set<string>()
+  let graphUpdatePromise: Promise<boolean> | undefined
+  let graphSyncPromise: Promise<boolean> | undefined
+  let pendingGraphSyncReason: string | undefined
+  let graphDebounce: ReturnType<typeof setTimeout> | undefined
   async function log(
     level: "debug" | "info" | "warn" | "error",
     message: string,
@@ -113,6 +132,126 @@ export const ReMeLocPlugin: Plugin = async ({ client, worktree }) => {
     })
   }
 
+  function normalizeGraphPath(file: unknown): string | undefined {
+    if (typeof file !== "string" || !file.trim()) return undefined
+    const root = path.resolve(worktree)
+    const absolute = path.isAbsolute(file)
+      ? path.resolve(file)
+      : path.resolve(root, file)
+    const relative = path.relative(root, absolute)
+    if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) {
+      return undefined
+    }
+    if (path.extname(relative).toLowerCase() !== ".py") return undefined
+    const ignored = new Set([
+      ".git",
+      ".mypy_cache",
+      ".opencode",
+      ".pytest_cache",
+      ".remeloc",
+      ".ruff_cache",
+      ".venv",
+      "__pycache__",
+      "build",
+      "dist",
+      "node_modules",
+    ])
+    if (relative.split(path.sep).some((part) => ignored.has(part))) {
+      return undefined
+    }
+    return path.normalize(relative)
+  }
+
+  function queueGraphChange(file: unknown) {
+    const relative = normalizeGraphPath(file)
+    if (!relative) return
+    pendingGraphFiles.add(relative)
+    if (graphDebounce) clearTimeout(graphDebounce)
+    graphDebounce = setTimeout(() => {
+      graphDebounce = undefined
+      void flushGraphUpdates("watcher_debounce")
+    }, graphDebounceMs)
+  }
+
+  async function flushGraphUpdates(reason: string): Promise<boolean> {
+    if (graphDebounce) {
+      clearTimeout(graphDebounce)
+      graphDebounce = undefined
+    }
+    if (graphUpdatePromise) {
+      const completed = await graphUpdatePromise
+      if (!completed || pendingGraphFiles.size === 0) return completed
+    }
+    if (pendingGraphFiles.size === 0) return true
+
+    const worker = async (): Promise<boolean> => {
+      while (pendingGraphFiles.size > 0) {
+        const batch = [...pendingGraphFiles].sort()
+        pendingGraphFiles.clear()
+        const args = ["graph-update", "--reason", reason]
+        for (const file of batch) args.push("--path", file)
+        const result = await runReMeLoc(worktree, args)
+        if (result.exitCode !== 0) {
+          for (const file of batch) pendingGraphFiles.add(file)
+          await log("error", "incremental graph update failed", {
+            reason,
+            files: batch,
+            error: result.stderr.trim(),
+          })
+          return false
+        }
+        await log("info", "incremental graph update completed", {
+          reason,
+          files: batch,
+          result: result.stdout.trim(),
+        })
+      }
+      return true
+    }
+    const current = worker()
+    graphUpdatePromise = current
+    try {
+      return await current
+    } finally {
+      if (graphUpdatePromise === current) graphUpdatePromise = undefined
+    }
+  }
+
+  async function syncGraph(reason: string): Promise<boolean> {
+    pendingGraphSyncReason = reason
+    if (graphSyncPromise) return graphSyncPromise
+    const worker = async (): Promise<boolean> => {
+      while (pendingGraphSyncReason) {
+        const syncReason = pendingGraphSyncReason
+        pendingGraphSyncReason = undefined
+        if (!(await flushGraphUpdates(`${syncReason}_pending`))) return false
+        const result = await runReMeLoc(worktree, [
+          "graph-sync",
+          "--reason",
+          syncReason,
+        ])
+        if (result.exitCode !== 0) {
+          await log("error", "graph reconciliation failed", {
+            reason: syncReason,
+            error: result.stderr.trim(),
+          })
+          return false
+        }
+        await log("info", "graph reconciliation completed", {
+          reason: syncReason,
+          result: result.stdout.trim(),
+        })
+      }
+      return true
+    }
+    const current = worker()
+    graphSyncPromise = current
+    try {
+      return await current
+    } finally {
+      if (graphSyncPromise === current) graphSyncPromise = undefined
+    }
+  }
   async function createState(): Promise<SessionState> {
     return {
       baselineHead: await gitText(worktree, ["rev-parse", "HEAD"]),
@@ -217,6 +356,8 @@ export const ReMeLocPlugin: Plugin = async ({ client, worktree }) => {
     }
   }
 
+  const startupGraphSync = syncGraph("plugin_start")
+
   return {
     tool: {
       remeloc_classify_task: tool({
@@ -314,6 +455,15 @@ export const ReMeLocPlugin: Plugin = async ({ client, worktree }) => {
           includeDrafts: tool.schema.boolean().optional(),
         },
         async execute(args) {
+          const startupReady =
+            (await startupGraphSync) ||
+            (await syncGraph("before_graph_symbol_search_recovery"))
+          if (
+            !startupReady ||
+            !(await flushGraphUpdates("before_graph_symbol_search"))
+          ) {
+            throw new Error("ReMeLoc graph update failed; refusing a stale graph query")
+          }
           const commandArgs = [
             "graph-symbol-search",
             "--query",
@@ -337,6 +487,15 @@ export const ReMeLocPlugin: Plugin = async ({ client, worktree }) => {
           includeDrafts: tool.schema.boolean().optional(),
         },
         async execute(args) {
+          const startupReady =
+            (await startupGraphSync) ||
+            (await syncGraph("before_graph_relation_search_recovery"))
+          if (
+            !startupReady ||
+            !(await flushGraphUpdates("before_graph_relation_search"))
+          ) {
+            throw new Error("ReMeLoc graph update failed; refusing a stale graph query")
+          }
           const commandArgs = [
             "graph-relation-search",
             "--node-id",
@@ -383,6 +542,19 @@ export const ReMeLocPlugin: Plugin = async ({ client, worktree }) => {
     event: async ({ event }) => {
       const value = event as unknown as Record<string, any>
       const sessionID = sessionIDFrom(value)
+      if (value.type === "file.watcher.updated") {
+        queueGraphChange(value.properties?.file)
+        return
+      }
+      if (value.type === "file.edited") {
+        queueGraphChange(value.properties?.file)
+        return
+      }
+      if (value.type === "vcs.branch.updated") {
+        await syncGraph("branch_updated")
+        return
+      }
+
       if (value.type === "session.created" && sessionID) {
         states.set(sessionID, await createState())
         return
@@ -405,13 +577,18 @@ export const ReMeLocPlugin: Plugin = async ({ client, worktree }) => {
           state = await createState()
           states.set(sessionID, state)
         }
+        const diffs = (value.properties?.diff ?? []) as Array<Record<string, any>>
+        for (const diff of diffs) {
+          queueGraphChange(diff.file ?? diff.path)
+        }
         state.diffSnapshots.push({
           created_at: new Date().toISOString(),
-          diffs: value.properties?.diff ?? [],
+          diffs,
         })
         return
       }
       if (value.type === "session.idle" && sessionID) {
+        await flushGraphUpdates("session_idle")
         await silentPostRun(sessionID)
       }
     },

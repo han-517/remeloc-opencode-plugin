@@ -18,6 +18,7 @@ Issue/PR、已提交的 Agent Task 和被当前任务实际使用的 commit 都�
 - init 中由用户明确选择的已提交 Agent Task 标记为 `verified`；普通 post-run 先生成 `draft`，默认检索不会使用未确认的 draft。
 - `session.idle` hook 静默保存对话、tool trace、patch、commit 与 memory build audit，不创建额外对话。
 - SQLite WAL + FTS5 存储，支持幂等 post-run 和 evidence usage 状态追踪。
+- 图谱按 Python 文件做 ownership 与内容哈希增量更新；OpenCode watcher、branch change、启动 reconciliation 和查询前 flush 共同避免读取旧图。
 
 ## 环境要求
 
@@ -101,6 +102,47 @@ remeloc --repo . init \
 | `.remeloc/memory.sqlite3` | commit candidate index、两类 memory、证据和审计记录 |
 | `.opencode/plugins/remeloc.ts` | OpenCode 自动加载的项目级插件 |
 
+### 2.1 图谱自动更新与恢复
+
+工程版不改变论文图谱的文件、目录、类、函数节点以及 `contains/imports/invokes/inherits`
+关系，只在底层增加文件 ownership、内容哈希和 revision 元数据：
+
+- 索引范围由 `git ls-files` 决定，同时包含未跟踪但未被 `.gitignore` 排除的 Python
+  文件；`.git`、`.remeloc`、`.opencode`、虚拟环境、依赖和构建目录始终跳过。
+- OpenCode 的 `file.watcher.updated`、`file.edited` 与 `session.diff` 会合并变化路径，
+  默认静默等待 750 ms 后批量更新；`vcs.branch.updated` 和插件启动会做一次全仓哈希
+  reconciliation，以覆盖 checkout、pull、merge 以及插件未运行期间发生的变化。
+- 只重新解析新增或内容变化的文件，然后清除这些文件及其旧依赖方拥有的语义边，
+  重新解析 import/call/inheritance；删除文件会删除其全部 owned nodes/edges。
+- 精确同内容重命名会为旧 file/node ID 保存 alias，已有 Structural Memory 仍可解析到
+  新节点。
+- 文件暂时存在语法错误时保留 last-known-good 子图并标记 `stale`，不会用半成品覆盖
+  可用图；文件修复后自动替换并清除 stale。post-run 在图谱 stale 时跳过 Structural
+  Memory 生成，但 Historical Memory 仍可正常写入。
+- 单批直接变化文件、受影响文件或影响比例超过 `.remeloc/config.json` 中
+  `graph_update` 阈值时自动回退到全量重建。图谱写入使用跨进程 lock 和临时文件原子
+  替换，失败不会破坏上一份 `graph.pkl`。
+
+这些命令主要用于诊断；正常使用时由插件自动调用，不会增加新的 OpenCode tool：
+
+```bash
+# 查看 revision、pending/stale 文件和最近更新原因
+remeloc --repo . graph-status
+
+# 全仓内容哈希 reconciliation；只解析真正变化的文件
+remeloc --repo . graph-sync --reason manual_check
+
+# 精确更新一个或多个路径
+remeloc --repo . graph-update --path src/a.py --path src/b.py --reason manual
+
+# schema 迁移或人工恢复时强制全量构建
+remeloc --repo . graph-rebuild
+```
+
+每次 build/update/no-op/fallback 都追加到 `.remeloc/logs/graph-updates.jsonl`，
+可以据此审计触发原因、直接变化文件、受影响文件、revision、stale 文件和回退原因。
+
+
 ### 3. 从业务仓库启动 OpenCode
 
 保持当前目录为刚刚 init 的业务仓库：
@@ -116,7 +158,7 @@ OpenCode 会自动加载 `.opencode/plugins/remeloc.ts`，无需修改 OpenCode 
 调用 remeloc_classify_task 分类当前任务，再调用 remeloc_memory_get；然后用 remeloc_graph_symbol_search 找到一个节点，并用 remeloc_graph_relation_search 展开该节点。不要修改代码。
 ```
 
-如果四个工具都能返回 JSON，项目级插件已成功加载。也可以在另一个终端检查
+如果六个工具都能正常注册，且上述四个只读调用能返回 JSON，项目级插件已成功加载。也可以在另一个终端检查
 ReMeLoc 本地状态：
 
 ```bash
@@ -180,6 +222,10 @@ flowchart LR
 ## 常用诊断
 
 ```bash
+remeloc --repo . graph-status
+remeloc --repo . graph-sync --reason manual_check
+remeloc --repo . graph-update --path path/to/changed.py --reason manual
+remeloc --repo . graph-rebuild
 remeloc --repo . status
 remeloc --repo . classify-task --task "add retry policy"
 remeloc --repo . memory-get --task-type feature_request --subtype api_parameter
@@ -193,7 +239,7 @@ remeloc --repo . graph-relation-search --node-id path/to/service.py:ServiceClass
 
 ```bash
 uv sync --extra dev
-uv run ruff check remeloc tests/remeloc
+uv run ruff check remeloc utils tests
 uv run pytest -q tests/remeloc
 
 cd opencode-plugin
@@ -213,6 +259,8 @@ memory 来源和 `5/10` 质量审计见
 [macOS + OpenCode + MiniMax M3 真实 Issue A/B 报告](docs/swebench-pydicom-ab-macos-minimax-m3.zh-CN.md)。
 
 更详细的边界、schema、Agent Task 分解和 hook 设计见 [中文工程设计](docs/opencode-plugin-design.zh-CN.md)。
+增量图谱的开源方案对照、ownership schema、更新算法、错误恢复、测试矩阵和性能数据见
+[增量代码图谱更新设计与测试](docs/incremental-graph-update.zh-CN.md)。
 
 ## 隐私与数据边界
 

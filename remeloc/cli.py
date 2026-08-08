@@ -12,7 +12,15 @@ from typing import Any, Dict, List, Sequence
 from remeloc.agent_tasks import discover_opencode_sessions, export_opencode_session
 from remeloc.initialize import VALID_COMPONENTS, initialize_repository
 from remeloc.post_run import run_post_run
-from remeloc.repository import ReMeLocError, RepoLayout, find_repo_root, read_config
+from remeloc.repository import (
+    ReMeLocError,
+    RepoLayout,
+    build_and_save_graph,
+    find_repo_root,
+    read_config,
+    read_graph_status,
+    update_and_save_graph,
+)
 from remeloc.retrieval import (
     classify_task_details,
     evidence_expand,
@@ -80,6 +88,21 @@ def _parser() -> argparse.ArgumentParser:
     )
     relation.add_argument("--max-chars", type=int, default=20000)
     relation.add_argument("--include-drafts", action="store_true")
+
+    graph_update = sub.add_parser("graph-update")
+    graph_update.add_argument(
+        "--path",
+        action="append",
+        default=[],
+        help="changed repository-relative or absolute Python path",
+    )
+    graph_update.add_argument("--reason", default="file_watcher")
+
+    graph_sync = sub.add_parser("graph-sync")
+    graph_sync.add_argument("--reason", default="manual_sync")
+
+    sub.add_parser("graph-rebuild")
+    sub.add_parser("graph-status")
 
     post = sub.add_parser("post-run")
     post.add_argument("--session-file", required=True, type=Path)
@@ -214,6 +237,7 @@ def _status(layout: RepoLayout) -> Dict[str, Any]:
         "root": str(layout.root),
         "config": config,
         "graph_exists": layout.graph.exists(),
+        "graph_status": read_graph_status(layout) if layout.graph.exists() else None,
         "counts": counts,
     }
 
@@ -271,6 +295,16 @@ def run(arguments: Sequence[str] = ()) -> Dict[str, Any]:
             max_chars=args.max_chars,
             include_drafts=args.include_drafts,
         )
+    if args.command == "graph-update":
+        return update_and_save_graph(
+            layout, changed_paths=args.path, reason=args.reason
+        )
+    if args.command == "graph-sync":
+        return update_and_save_graph(layout, reason=args.reason)
+    if args.command == "graph-rebuild":
+        return build_and_save_graph(layout)
+    if args.command == "graph-status":
+        return read_graph_status(layout)
     if args.command == "post-run":
         return run_post_run(layout, args.session_file.resolve())
     if args.command == "status":

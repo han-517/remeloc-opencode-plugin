@@ -12,6 +12,7 @@ from remeloc.git_history import commit_patch, utc_now
 from remeloc.models import HistoricalCase, StructuralMemory
 from remeloc.repository import RepoLayout, load_graph, read_config
 from remeloc.store import MemoryStore
+from utils.graph.incremental import GRAPH_INDEX_KEY, graph_status
 from utils.retrieval.graph_search import build_relation_tree, render_relation_tree
 
 TASK_TYPE_ALIASES = {
@@ -328,6 +329,50 @@ def _visible_structural(
     return visible
 
 
+def _memory_node_ids(graph: Any, node_id: str) -> List[str]:
+    """Include former stable IDs that alias to the current graph node."""
+
+    index = graph.graph.get(GRAPH_INDEX_KEY, {})
+    aliases = index.get("node_aliases", {}) if isinstance(index, dict) else {}
+    result = {node_id}
+    changed = True
+    while changed:
+        changed = False
+        for old_id, new_id in aliases.items():
+            if new_id in result and old_id not in result:
+                result.add(old_id)
+                changed = True
+    return sorted(result)
+
+
+def _resolve_node_alias(graph: Any, node_id: str) -> str:
+    index = graph.graph.get(GRAPH_INDEX_KEY, {})
+    aliases = index.get("node_aliases", {}) if isinstance(index, dict) else {}
+    resolved = node_id
+    visited = {resolved}
+    while resolved in aliases:
+        candidate = str(aliases[resolved])
+        if candidate in visited:
+            break
+        resolved = candidate
+        visited.add(resolved)
+    return resolved
+
+
+def _node_structural_memories(
+    store: MemoryStore,
+    fingerprint: str,
+    graph: Any,
+    node_id: str,
+    include_drafts: bool,
+) -> List[StructuralMemory]:
+    memories: Dict[str, StructuralMemory] = {}
+    for candidate in _memory_node_ids(graph, node_id):
+        for memory in store.list_structural_memories(fingerprint, candidate):
+            memories[memory.memory_id] = memory
+    return _visible_structural(store, list(memories.values()), include_drafts)
+
+
 def graph_symbol_search(
     layout: RepoLayout,
     query: str,
@@ -338,6 +383,7 @@ def graph_symbol_search(
     """Return candidate graph nodes only; relation expansion is a separate tool."""
 
     graph = load_graph(layout)
+    freshness = graph_status(graph, str(layout.root))
     store = MemoryStore(layout.database)
     fingerprint = read_config(layout)["repo_fingerprint"]
     scored = [(_symbol_score(query, str(node)), str(node)) for node in graph.nodes]
@@ -346,9 +392,11 @@ def graph_symbol_search(
     matches = []
     for score, node_id in scored[:limit]:
         attributes = graph.nodes[node_id]
-        structural = _visible_structural(
+        structural = _node_structural_memories(
             store,
-            store.list_structural_memories(fingerprint, node_id),
+            fingerprint,
+            graph,
+            node_id,
             include_drafts,
         )
         matches.append(
@@ -366,6 +414,7 @@ def graph_symbol_search(
         "matches": matches,
         "relations_included": False,
         "next": "Choose an exact node_id and call remeloc_graph_relation_search.",
+        "graph": freshness,
     }
 
 
@@ -388,6 +437,9 @@ def graph_relation_search(
     """Expand one exact node with bounded relations and attached Structural Memory."""
 
     graph = load_graph(layout)
+    freshness = graph_status(graph, str(layout.root))
+    requested_node_id = node_id
+    node_id = _resolve_node_alias(graph, node_id)
     if node_id not in graph:
         suggestions = graph_symbol_search(
             layout, node_id, limit=5, include_drafts=include_drafts
@@ -415,13 +467,17 @@ def graph_relation_search(
         rendered = rendered[: max_chars - len(marker)] + marker
     store = MemoryStore(layout.database)
     fingerprint = read_config(layout)["repo_fingerprint"]
-    structural = _visible_structural(
+    structural = _node_structural_memories(
         store,
-        store.list_structural_memories(fingerprint, node_id),
+        fingerprint,
+        graph,
+        node_id,
         include_drafts,
     )
     return {
         "ok": True,
+        "requested_node_id": requested_node_id,
+        "resolved_alias": node_id if node_id != requested_node_id else None,
         "node_id": node_id,
         "relations": rendered,
         "relation_chars": len(rendered),
@@ -430,6 +486,7 @@ def graph_relation_search(
         "max_depth": max_depth,
         "max_children": max_children,
         "structural_memory": [item.to_dict() for item in structural],
+        "graph": freshness,
         "source_read": "Use OpenCode's native Read tool on the node's file and line range.",
     }
 

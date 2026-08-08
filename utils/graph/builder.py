@@ -29,18 +29,24 @@ def resolve_module(module_name: str, repo_path: str) -> Optional[str]:
         File path if found, None otherwise
     """
     # Try to resolve as a .py file
-    module_path = os.path.join(repo_path, module_name.replace('.', '/') + '.py')
+    module_path = os.path.join(repo_path, module_name.replace(".", "/") + ".py")
     if os.path.isfile(module_path):
         return module_path
 
     # Try to resolve as a package (__init__.py)
-    init_path = os.path.join(repo_path, module_name.replace('.', '/'), '__init__.py')
+    init_path = os.path.join(repo_path, module_name.replace(".", "/"), "__init__.py")
     if os.path.isfile(init_path):
         return init_path
 
     return None
 
-def add_imports(root_node: str, imports: List[Dict[str, Any]], graph: nx.MultiDiGraph, repo_path: str):
+
+def add_imports(
+    root_node: str,
+    imports: List[Dict[str, Any]],
+    graph: nx.MultiDiGraph,
+    repo_path: str,
+):
     """
     Add import edges to the graph.
 
@@ -51,43 +57,52 @@ def add_imports(root_node: str, imports: List[Dict[str, Any]], graph: nx.MultiDi
         repo_path: Path to repository root
     """
     for imp in imports:
-        if imp['type'] == 'import':
+        if imp["type"] == "import":
             # Handle 'import module' statements
-            module_name = imp['module']
+            module_name = imp["module"]
             module_path = resolve_module(module_name, repo_path)
             if module_path:
                 imp_filename = os.path.relpath(module_path, repo_path)
                 if graph.has_node(imp_filename):
-                    graph.add_edge(root_node, imp_filename,
-                                   type=EdgeType.IMPORTS.value,
-                                   alias=imp['alias'])
-        elif imp['type'] == 'from':
+                    graph.add_edge(
+                        root_node,
+                        imp_filename,
+                        type=EdgeType.IMPORTS.value,
+                        alias=imp["alias"],
+                    )
+        elif imp["type"] == "from":
             # Handle 'from module import entity' statements
-            module_name = imp['module']
-            entities = imp['entities']
+            module_name = imp["module"]
+            entities = imp["entities"]
 
-            if len(entities) == 1 and entities[0]['name'] == '*':
+            if len(entities) == 1 and entities[0]["name"] == "*":
                 # Handle 'from module import *' as 'import module' statement
                 module_path = resolve_module(module_name, repo_path)
                 if module_path:
                     imp_filename = os.path.relpath(module_path, repo_path)
                     if graph.has_node(imp_filename):
-                        graph.add_edge(root_node, imp_filename,
-                                       type=EdgeType.IMPORTS.value,
-                                       alias=None)
+                        graph.add_edge(
+                            root_node,
+                            imp_filename,
+                            type=EdgeType.IMPORTS.value,
+                            alias=None,
+                        )
                 continue  # Skip further processing for 'import *'
 
             for entity in entities:
-                entity_name, entity_alias = entity['name'], entity['alias']
+                entity_name, entity_alias = entity["name"], entity["alias"]
                 entity_module_name = f"{module_name}.{entity_name}"
                 entity_module_path = resolve_module(entity_module_name, repo_path)
                 if entity_module_path:
                     # Entity is a submodule
                     entity_filename = os.path.relpath(entity_module_path, repo_path)
                     if graph.has_node(entity_filename):
-                        graph.add_edge(root_node, entity_filename,
-                                       type=EdgeType.IMPORTS.value,
-                                       alias=entity_alias)
+                        graph.add_edge(
+                            root_node,
+                            entity_filename,
+                            type=EdgeType.IMPORTS.value,
+                            alias=entity_alias,
+                        )
                 else:
                     # Entity might be an attribute inside the module
                     module_path = resolve_module(module_name, repo_path)
@@ -95,23 +110,35 @@ def add_imports(root_node: str, imports: List[Dict[str, Any]], graph: nx.MultiDi
                         imp_filename = os.path.relpath(module_path, repo_path)
                         node = f"{imp_filename}:{entity_name}"
                         if graph.has_node(node):
-                            graph.add_edge(root_node, node,
-                                           type=EdgeType.IMPORTS.value,
-                                           alias=entity_alias)
+                            graph.add_edge(
+                                root_node,
+                                node,
+                                type=EdgeType.IMPORTS.value,
+                                alias=entity_alias,
+                            )
                         elif graph.has_node(imp_filename):
-                            graph.add_edge(root_node, imp_filename,
-                                           type=EdgeType.IMPORTS.value,
-                                           alias=entity_alias)
+                            graph.add_edge(
+                                root_node,
+                                imp_filename,
+                                type=EdgeType.IMPORTS.value,
+                                alias=entity_alias,
+                            )
 
-def get_inner_nodes(query_node: str, src_node: str, graph: nx.MultiDiGraph) -> List[str]:
+
+def get_inner_nodes(
+    query_node: str, src_node: str, graph: nx.MultiDiGraph
+) -> List[str]:
     """Get all inner nodes contained within a parent node."""
     inner_nodes = []
     for _, dst_node, attr in graph.edges(src_node, data=True):
-        if attr['type'] == EdgeType.CONTAINS.value and dst_node != query_node:
+        if attr["type"] == EdgeType.CONTAINS.value and dst_node != query_node:
             inner_nodes.append(dst_node)
-            if graph.nodes[dst_node]['type'] == NodeType.CLASS.value:  # only include class's inner nodes
+            if (
+                graph.nodes[dst_node]["type"] == NodeType.CLASS.value
+            ):  # only include class's inner nodes
                 inner_nodes.extend(get_inner_nodes(query_node, dst_node, graph))
     return inner_nodes
+
 
 def find_all_possible_callee(node: str, graph: nx.MultiDiGraph):
     """Find all possible callee nodes for a given node."""
@@ -123,45 +150,61 @@ def find_all_possible_callee(node: str, graph: nx.MultiDiGraph):
         """Find parent node via CONTAINS edge."""
         for predecessor in graph.predecessors(_cur_node):
             for _key, attr in graph.get_edge_data(predecessor, _cur_node).items():
-                if attr['type'] == EdgeType.CONTAINS.value:
+                if attr["type"] == EdgeType.CONTAINS.value:
                     return predecessor
         return None
 
     while True:
         callee_nodes.extend(get_inner_nodes(pre_node, cur_node, graph))
 
-        if graph.nodes[cur_node]['type'] == NodeType.FILE.value:
+        if graph.nodes[cur_node]["type"] == NodeType.FILE.value:
             # check recursive imported files
             file_list = []
             file_stack = [cur_node]
             while len(file_stack) > 0:
                 for _, dst_node, attr in graph.edges(file_stack.pop(), data=True):
-                    if (attr['type'] == EdgeType.IMPORTS.value and
-                        dst_node not in file_list + [cur_node]):
-                        if (graph.nodes[dst_node]['type'] == NodeType.FILE.value and
-                            dst_node.endswith('__init__.py')):
+                    if attr[
+                        "type"
+                    ] == EdgeType.IMPORTS.value and dst_node not in file_list + [
+                        cur_node
+                    ]:
+                        if graph.nodes[dst_node][
+                            "type"
+                        ] == NodeType.FILE.value and dst_node.endswith("__init__.py"):
                             file_list.append(dst_node)
                             file_stack.append(dst_node)
 
             for file in file_list:
                 callee_nodes.extend(get_inner_nodes(cur_node, file, graph))
                 for _, dst_node, attr in graph.edges(file, data=True):
-                    if attr['type'] == EdgeType.IMPORTS.value:
-                        if attr['alias'] is not None:
-                            callee_alias[attr['alias']] = dst_node
-                        if graph.nodes[dst_node]['type'] in [NodeType.FILE.value, NodeType.CLASS.value]:
+                    if attr["type"] == EdgeType.IMPORTS.value:
+                        if attr["alias"] is not None:
+                            callee_alias[attr["alias"]] = dst_node
+                        if graph.nodes[dst_node]["type"] in [
+                            NodeType.FILE.value,
+                            NodeType.CLASS.value,
+                        ]:
                             callee_nodes.extend(get_inner_nodes(file, dst_node, graph))
-                        if graph.nodes[dst_node]['type'] in [NodeType.FUNCTION.value, NodeType.CLASS.value]:
+                        if graph.nodes[dst_node]["type"] in [
+                            NodeType.FUNCTION.value,
+                            NodeType.CLASS.value,
+                        ]:
                             callee_nodes.append(dst_node)
 
             # check imported functions and classes
             for _, dst_node, attr in graph.edges(cur_node, data=True):
-                if attr['type'] == EdgeType.IMPORTS.value:
-                    if attr['alias'] is not None:
-                        callee_alias[attr['alias']] = dst_node
-                    if graph.nodes[dst_node]['type'] in [NodeType.FILE.value, NodeType.CLASS.value]:
+                if attr["type"] == EdgeType.IMPORTS.value:
+                    if attr["alias"] is not None:
+                        callee_alias[attr["alias"]] = dst_node
+                    if graph.nodes[dst_node]["type"] in [
+                        NodeType.FILE.value,
+                        NodeType.CLASS.value,
+                    ]:
                         callee_nodes.extend(get_inner_nodes(cur_node, dst_node, graph))
-                    if graph.nodes[dst_node]['type'] in [NodeType.FUNCTION.value, NodeType.CLASS.value]:
+                    if graph.nodes[dst_node]["type"] in [
+                        NodeType.FUNCTION.value,
+                        NodeType.CLASS.value,
+                    ]:
                         callee_nodes.append(dst_node)
 
             break
@@ -173,10 +216,11 @@ def find_all_possible_callee(node: str, graph: nx.MultiDiGraph):
 
     return callee_nodes, callee_alias
 
+
 def analyze_init(node: str, code_tree: ast.AST, graph: nx.MultiDiGraph, repo_path: str):
     """Analyze class __init__ method for invocations and inheritance."""
-    caller_name = node.split(':')[-1].split('.')[-1]
-    file_path = os.path.join(repo_path, node.split(':')[0])
+    caller_name = node.split(":")[-1].split(".")[-1]
+    file_path = os.path.join(repo_path, node.split(":")[0])
 
     invocations = []
     inheritances = []
@@ -192,7 +236,9 @@ def analyze_init(node: str, code_tree: ast.AST, graph: nx.MultiDiGraph, repo_pat
             add_invoke(_decorator_node.id)
         else:
             for _sub_node in ast.walk(_decorator_node):
-                if isinstance(_sub_node, ast.Call) and isinstance(_sub_node.func, ast.Name):
+                if isinstance(_sub_node, ast.Call) and isinstance(
+                    _sub_node.func, ast.Name
+                ):
                     add_invoke(_sub_node.func.id)
                 elif isinstance(_sub_node, ast.Attribute):
                     add_invoke(_sub_node.attr)
@@ -216,7 +262,10 @@ def analyze_init(node: str, code_tree: ast.AST, graph: nx.MultiDiGraph, repo_pat
                 process_decorator_node(decorator_node)
 
             for body_item in ast_node.body:
-                if isinstance(body_item, ast.FunctionDef) and body_item.name == '__init__':
+                if (
+                    isinstance(body_item, ast.FunctionDef)
+                    and body_item.name == "__init__"
+                ):
                     # add imports
                     imports = find_imports(file_path, repo_path, tree=body_item)
                     add_imports(node, imports, graph, repo_path)
@@ -228,17 +277,22 @@ def analyze_init(node: str, code_tree: ast.AST, graph: nx.MultiDiGraph, repo_pat
                         if isinstance(sub_node, ast.Call):
                             if isinstance(sub_node.func, ast.Name):  # function or class
                                 add_invoke(sub_node.func.id)
-                            if isinstance(sub_node.func, ast.Attribute):  # member function
+                            if isinstance(
+                                sub_node.func, ast.Attribute
+                            ):  # member function
                                 add_invoke(sub_node.func.attr)
                     break
             break
 
     return invocations, inheritances
 
-def analyze_invokes(node: str, code_tree: ast.AST, graph: nx.MultiDiGraph, repo_path: str):
+
+def analyze_invokes(
+    node: str, code_tree: ast.AST, graph: nx.MultiDiGraph, repo_path: str
+):
     """Analyze function for invocations."""
-    caller_name = node.split(':')[-1].split('.')[-1]
-    file_path = os.path.join(repo_path, node.split(':')[0])
+    caller_name = node.split(":")[-1].split(".")[-1]
+    file_path = os.path.join(repo_path, node.split(":")[0])
 
     # store all the invokes found
     invocations = []
@@ -251,7 +305,9 @@ def analyze_invokes(node: str, code_tree: ast.AST, graph: nx.MultiDiGraph, repo_
             add_invoke(_decorator_node.id)
         else:
             for _sub_node in ast.walk(_decorator_node):
-                if isinstance(_sub_node, ast.Call) and isinstance(_sub_node.func, ast.Name):
+                if isinstance(_sub_node, ast.Call) and isinstance(
+                    _sub_node.func, ast.Name
+                ):
                     add_invoke(_sub_node.func.id)
                 elif isinstance(_sub_node, ast.Attribute):
                     add_invoke(_sub_node.attr)
@@ -271,8 +327,10 @@ def analyze_invokes(node: str, code_tree: ast.AST, graph: nx.MultiDiGraph, repo_
 
     # Traverse AST nodes to find invokes
     for ast_node in ast.walk(code_tree):
-        if (isinstance(ast_node, (ast.FunctionDef, ast.AsyncFunctionDef))
-                and ast_node.name == caller_name):
+        if (
+            isinstance(ast_node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and ast_node.name == caller_name
+        ):
             # Add imports
             imports = find_imports(file_path, repo_path, tree=ast_node)
             add_imports(node, imports, graph, repo_path)
@@ -287,7 +345,10 @@ def analyze_invokes(node: str, code_tree: ast.AST, graph: nx.MultiDiGraph, repo_
 
     return invocations
 
-def build_graph(repo_path: str, fuzzy_search: bool = True, global_import: bool = False) -> nx.MultiDiGraph:
+
+def build_graph(
+    repo_path: str, fuzzy_search: bool = True, global_import: bool = False
+) -> nx.MultiDiGraph:
     """
     Build a code knowledge graph from a repository.
 
@@ -303,24 +364,22 @@ def build_graph(repo_path: str, fuzzy_search: bool = True, global_import: bool =
     file_nodes = {}
 
     ## add nodes
-    graph.add_node('/', type=NodeType.DIRECTORY.value)
+    graph.add_node("/", type=NodeType.DIRECTORY.value)
     dir_stack: List[str] = []
     dir_include_stack: List[bool] = []
     for root, _, files in os.walk(repo_path):
-
         # add directory nodes and edges
         dirname = os.path.relpath(root, repo_path)
-        if dirname == '.':
-            dirname = '/'
+        if dirname == ".":
+            dirname = "/"
         elif is_skip_dir(dirname):
             continue
         else:
             graph.add_node(dirname, type=NodeType.DIRECTORY.value)
-            parent_dirname  = os.path.dirname(dirname)
-            if parent_dirname == '':
-                parent_dirname = '/'
-            graph.add_edge(parent_dirname, dirname,
-                           type=EdgeType.CONTAINS.value)
+            parent_dirname = os.path.dirname(dirname)
+            if parent_dirname == "":
+                parent_dirname = "/"
+            graph.add_edge(parent_dirname, dirname, type=EdgeType.CONTAINS.value)
 
         # in reverse step, remove directories that do not contain .py file
         while len(dir_stack) > 0 and not dirname.startswith(dir_stack[-1]):
@@ -328,13 +387,13 @@ def build_graph(repo_path: str, fuzzy_search: bool = True, global_import: bool =
                 graph.remove_node(dir_stack[-1])
             dir_stack.pop()
             dir_include_stack.pop()
-        if dirname != '/':
+        if dirname != "/":
             dir_stack.append(dirname)
             dir_include_stack.append(False)
 
         dir_has_py = False
         for file in files:
-            if file.endswith('.py'):
+            if file.endswith(".py"):
                 dir_has_py = True
 
                 # add file nodes
@@ -344,10 +403,12 @@ def build_graph(repo_path: str, fuzzy_search: bool = True, global_import: bool =
                     if os.path.islink(file_path):
                         continue
                     else:
-                        with open(file_path, 'r') as f:
+                        with open(file_path, "r") as f:
                             file_content = f.read()
 
-                    graph.add_node(filename, type=NodeType.FILE.value, code=file_content)
+                    graph.add_node(
+                        filename, type=NodeType.FILE.value, code=file_content
+                    )
                     file_nodes[filename] = file_path
 
                     nodes = analyze_file(file_path)
@@ -357,21 +418,30 @@ def build_graph(repo_path: str, fuzzy_search: bool = True, global_import: bool =
 
                 # add function/class nodes
                 for node in nodes:
-                    full_name = f'{filename}:{node["name"]}'
-                    graph.add_node(full_name, type=node['type'].value, code=node['code'],
-                                   start_line=node['start_line'], end_line=node['end_line'])
+                    full_name = f"{filename}:{node['name']}"
+                    graph.add_node(
+                        full_name,
+                        type=node["type"].value,
+                        code=node["code"],
+                        start_line=node["start_line"],
+                        end_line=node["end_line"],
+                    )
 
                 # add edges with type=contains
                 graph.add_edge(dirname, filename, type=EdgeType.CONTAINS.value)
                 for node in nodes:
-                    full_name = f'{filename}:{node["name"]}'
-                    name_list = node['name'].split('.')
+                    full_name = f"{filename}:{node['name']}"
+                    name_list = node["name"].split(".")
                     if len(name_list) == 1:
-                        graph.add_edge(filename, full_name, type=EdgeType.CONTAINS.value)
+                        graph.add_edge(
+                            filename, full_name, type=EdgeType.CONTAINS.value
+                        )
                     else:
-                        parent_name = '.'.join(name_list[:-1])
-                        full_parent_name = f'{filename}:{parent_name}'
-                        graph.add_edge(full_parent_name, full_name, type=EdgeType.CONTAINS.value)
+                        parent_name = ".".join(name_list[:-1])
+                        full_parent_name = f"{filename}:{parent_name}"
+                        graph.add_edge(
+                            full_parent_name, full_name, type=EdgeType.CONTAINS.value
+                        )
 
         # keep all parent directories
         if dir_has_py:
@@ -396,15 +466,18 @@ def build_graph(repo_path: str, fuzzy_search: bool = True, global_import: bool =
     global_name_dict = defaultdict(list)
     if global_import:
         for node in graph.nodes():
-            node_name = node.split(':')[-1].split('.')[-1]
+            node_name = node.split(":")[-1].split(".")[-1]
             global_name_dict[node_name].append(node)
 
     ## add edges start from class/function
     for node, attributes in graph.nodes(data=True):
-        if attributes.get('type') not in [NodeType.CLASS.value, NodeType.FUNCTION.value]:
+        if attributes.get("type") not in [
+            NodeType.CLASS.value,
+            NodeType.FUNCTION.value,
+        ]:
             continue
 
-        caller_code_tree = ast.parse(graph.nodes[node]['code'])
+        caller_code_tree = ast.parse(graph.nodes[node]["code"])
 
         # construct possible callee dict (name -> node) based on graph connectivity
         callee_nodes, callee_alias = find_all_possible_callee(node, graph)
@@ -412,21 +485,23 @@ def build_graph(repo_path: str, fuzzy_search: bool = True, global_import: bool =
             # for nodes with the same suffix, keep every nodes
             callee_name_dict = defaultdict(list)
             for callee_node in set(callee_nodes):
-                callee_name = callee_node.split(':')[-1].split('.')[-1]
+                callee_name = callee_node.split(":")[-1].split(".")[-1]
                 callee_name_dict[callee_name].append(callee_node)
             for alias, callee_node in callee_alias.items():
                 callee_name_dict[alias].append(callee_node)
         else:
             # for nodes with the same suffix, only keep the nearest node
             callee_name_dict = {
-                callee_node.split(':')[-1].split('.')[-1]: callee_node
+                callee_node.split(":")[-1].split(".")[-1]: callee_node
                 for callee_node in callee_nodes[::-1]
             }
             callee_name_dict.update(callee_alias)
 
         # analysis invokes and inherits, add (top-level) imports edges (class/function -> class/function)
-        if attributes.get('type') == NodeType.CLASS.value:
-            invocations, inheritances = analyze_init(node, caller_code_tree, graph, repo_path)
+        if attributes.get("type") == NodeType.CLASS.value:
+            invocations, inheritances = analyze_init(
+                node, caller_code_tree, graph, repo_path
+            )
         else:
             invocations = analyze_invokes(node, caller_code_tree, graph, repo_path)
             inheritances = []
@@ -445,7 +520,9 @@ def build_graph(repo_path: str, fuzzy_search: bool = True, global_import: bool =
                 global_fuzzy_nodes = global_name_dict.get(callee_name)
                 if global_fuzzy_nodes:
                     for global_fuzzy_node in global_fuzzy_nodes:
-                        graph.add_edge(node, global_fuzzy_node, type=EdgeType.INVOKES.value)
+                        graph.add_edge(
+                            node, global_fuzzy_node, type=EdgeType.INVOKES.value
+                        )
 
         # add inherits edges (class -> class)
         for callee_name in set(inheritances):
@@ -461,6 +538,22 @@ def build_graph(repo_path: str, fuzzy_search: bool = True, global_import: bool =
                 global_fuzzy_nodes = global_name_dict.get(callee_name)
                 if global_fuzzy_nodes:
                     for global_fuzzy_node in global_fuzzy_nodes:
-                        graph.add_edge(node, global_fuzzy_node, type=EdgeType.INHERITS.value)
+                        graph.add_edge(
+                            node, global_fuzzy_node, type=EdgeType.INHERITS.value
+                        )
 
     return graph
+
+
+# Keep the original helpers and relation semantics above. The public builder now
+# delegates to the file-owned implementation so full and incremental runs share
+# one indexed graph format.
+_legacy_build_graph = build_graph
+
+
+def build_graph(
+    repo_path: str, fuzzy_search: bool = True, global_import: bool = False
+) -> nx.MultiDiGraph:
+    from utils.graph.incremental import build_graph as build_indexed_graph
+
+    return build_indexed_graph(repo_path, fuzzy_search, global_import)

@@ -17,6 +17,7 @@ from remeloc.compiler import classify_task, compile_case, episode_to_case
 from remeloc.git_history import commit_to_case
 from remeloc.repository import RepoLayout, load_graph, read_config
 from remeloc.store import MemoryStore
+from utils.graph.incremental import graph_status
 
 
 def _now() -> str:
@@ -105,15 +106,29 @@ def run_post_run(
     try:
         graph: Optional[Any] = None
         if layout.graph.exists():
-            graph = load_graph(layout)
+            loaded_graph = load_graph(layout)
+            freshness = graph_status(loaded_graph, str(layout.root))
             log["reads"].append(
                 {
                     "kind": "repository_graph",
                     "path": str(layout.graph),
-                    "nodes": graph.number_of_nodes(),
-                    "edges": graph.number_of_edges(),
+                    "nodes": loaded_graph.number_of_nodes(),
+                    "edges": loaded_graph.number_of_edges(),
+                    "revision": freshness.get("revision"),
+                    "state": freshness.get("state"),
+                    "stale_files": freshness.get("stale_files", []),
                 }
             )
+            if freshness.get("state") == "fresh":
+                graph = loaded_graph
+            else:
+                log["skipped"].append(
+                    {
+                        "kind": "structural_memory",
+                        "reason": "repository graph is stale",
+                        "graph": freshness,
+                    }
+                )
 
         episodes = decompose_agent_task(task, layout.root)
         max_structural = int(
