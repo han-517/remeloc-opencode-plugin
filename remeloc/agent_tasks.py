@@ -122,6 +122,14 @@ def normalize_opencode_export(
             }
             tool_events.append(event)
 
+    captured_task_text = str(capture.get("task_text") or "").strip()
+    if captured_task_text:
+        user_messages = [
+            message for message in normalized_messages if message.get("role") == "user"
+        ]
+        if len(user_messages) == 1:
+            user_messages[0]["text"] = captured_task_text
+
     last_assistant = next(
         (
             message for message in reversed(normalized_messages)
@@ -165,7 +173,9 @@ def normalize_opencode_export(
         repo_fingerprint=repo_fingerprint,
         started_at=started_at,
         ended_at=ended_at,
-        title=str(session.get("title") or capture.get("title") or session_id),
+        title=captured_task_text.splitlines()[0][:200]
+        if captured_task_text
+        else str(session.get("title") or capture.get("title") or session_id),
         messages=normalized_messages,
         tool_events=tool_events,
         diff_snapshots=diff_snapshots,

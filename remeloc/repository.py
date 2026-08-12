@@ -6,11 +6,13 @@ import hashlib
 import json
 import os
 import pickle
+import re
 import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
+from urllib.parse import urlsplit
 
 
 class ReMeLocError(RuntimeError):
@@ -62,7 +64,7 @@ def git(
     text: bool = True,
 ) -> subprocess.CompletedProcess:
     result = subprocess.run(
-        ["git", "-C", str(root)] + arguments,
+        ["git", "-C", str(root), *arguments],
         check=False,
         capture_output=True,
         text=text,
@@ -83,8 +85,51 @@ def find_repo_root(start: Optional[Path] = None) -> Path:
     return Path(result.stdout.strip()).resolve()
 
 
-def repo_fingerprint(root: Path) -> str:
-    """Fingerprint a repository without depending on GitHub availability."""
+def _canonical_remote(remote: str) -> str:
+    """Normalize equivalent Git transports to one repository identity."""
+
+    value = remote.strip().replace("\\", "/")
+    scp_style = re.match(r"^(?:[^@/\s]+@)?([^:/\s]+):(.+)$", value)
+    if scp_style and "://" not in value:
+        host = scp_style.group(1).lower()
+        path = scp_style.group(2)
+        canonical = f"{host}/{path}"
+    elif "://" in value:
+        parsed = urlsplit(value)
+        if parsed.hostname:
+            canonical = f"{parsed.hostname.lower()}/{parsed.path.lstrip('/')}"
+        else:
+            canonical = f"local:{parsed.path}"
+    else:
+        try:
+            canonical = "local:" + Path(value).expanduser().resolve().as_posix()
+        except OSError:
+            canonical = f"local:{value}"
+    canonical = canonical.rstrip("/")
+    if canonical.lower().endswith(".git"):
+        canonical = canonical[:-4]
+    return canonical
+
+
+def repository_identity(root: Path) -> str:
+    """Return a revision-independent repository identity when a remote exists."""
+
+    remote = git(root, ["config", "--get", "remote.origin.url"], check=False)
+    origin = remote.stdout.strip() if remote.returncode == 0 else ""
+    if origin:
+        return f"remote:{_canonical_remote(origin)}"
+    first = git(root, ["rev-list", "--max-parents=0", "HEAD"], check=False)
+    initial_sha = first.stdout.splitlines()[0].strip() if first.stdout.strip() else ""
+    if initial_sha:
+        return f"root:{initial_sha}"
+    local_path = root.resolve().as_posix()
+    if os.name == "nt":
+        local_path = local_path.casefold()
+    return f"path:{local_path}"
+
+
+def legacy_repo_fingerprint(root: Path) -> str:
+    """Compute the pre-v2 fingerprint solely for verified local migration."""
 
     remote = git(root, ["config", "--get", "remote.origin.url"], check=False)
     origin = remote.stdout.strip() if remote.returncode == 0 else ""
@@ -94,13 +139,29 @@ def repo_fingerprint(root: Path) -> str:
     return hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24]
 
 
+def repositories_share_history(left: Path, right: Path) -> bool:
+    """Verify repository lineage without requiring either remote to be present."""
+
+    roots: List[set[str]] = []
+    for candidate in (left, right):
+        result = git(candidate, ["rev-list", "--max-parents=0", "HEAD"], check=False)
+        if result.returncode != 0:
+            return False
+        roots.append({line.strip() for line in result.stdout.splitlines() if line.strip()})
+    return bool(roots[0] and roots[1] and roots[0].intersection(roots[1]))
+
+
+def repo_fingerprint(root: Path) -> str:
+    """Fingerprint stable repository identity, never the checked-out revision."""
+
+    return hashlib.sha256(repository_identity(root).encode("utf-8")).hexdigest()[:24]
+
+
 def default_config(root: Path) -> Dict[str, Any]:
     return {
         "schema_version": 1,
         "repo_fingerprint": repo_fingerprint(root),
-        "runtime": {
-            "python_executable": sys.executable,
-        },
+        "runtime": {"python_executable": sys.executable},
         "components": {
             "graph": True,
             "commit_index": True,
@@ -108,11 +169,16 @@ def default_config(root: Path) -> Dict[str, Any]:
             "issue_pr": False,
             "plugin": True,
         },
+        "graph": {
+            "schema_version": 3,
+            "languages": ["python", "arkts", "typescript", "javascript"],
+            "incremental_boundary": "file_content_hash",
+        },
         "agent_tasks": {
             "require_commit": True,
             "require_nonempty_patch": True,
             "require_success": True,
-            "max_structural_per_task": 15,
+            "max_structural_per_task": 5,
         },
         "post_run": {
             "enabled": True,
@@ -144,17 +210,73 @@ def write_config(layout: RepoLayout, config: Dict[str, Any]) -> None:
     temporary.replace(layout.config)
 
 
-def build_and_save_graph(layout: RepoLayout) -> Dict[str, int]:
-    """Build the original Python graph and persist it repository-locally."""
-
-    from utils.graph.builder import build_graph
-
-    graph = build_graph(str(layout.root))
+def _save_graph(layout: RepoLayout, graph: Any) -> None:
+    layout.create()
     temporary = layout.graph.with_suffix(".tmp")
     with temporary.open("wb") as handle:
         pickle.dump(graph, handle)
     temporary.replace(layout.graph)
-    return {"nodes": graph.number_of_nodes(), "edges": graph.number_of_edges()}
+
+
+def _graph_stats(graph: Any) -> Dict[str, Any]:
+    parse_errors = [
+        str(node)
+        for node, attributes in graph.nodes(data=True)
+        if attributes.get("type") == "file" and attributes.get("parse_error")
+    ]
+    recovered = [
+        str(node)
+        for node, attributes in graph.nodes(data=True)
+        if attributes.get("type") == "file"
+        and attributes.get("parse_quality") == "recovered"
+    ]
+    diagnostics = [
+        str(node)
+        for node, attributes in graph.nodes(data=True)
+        if attributes.get("type") == "file" and attributes.get("raw_parse_error")
+    ]
+    return {
+        "nodes": graph.number_of_nodes(),
+        "edges": graph.number_of_edges(),
+        "files": len(graph.graph.get("file_hashes") or {}),
+        "languages": list(graph.graph.get("languages") or []),
+        "parse_error_files": parse_errors,
+        "recovered_parse_files": recovered,
+        "raw_parse_diagnostic_files": diagnostics,
+        "graph_schema_version": graph.graph.get("schema_version"),
+    }
+
+
+def build_and_save_graph(layout: RepoLayout) -> Dict[str, Any]:
+    """Build the unified Python/ArkTS graph and persist it atomically."""
+
+    from utils.graph.builder import build_graph
+
+    graph = build_graph(str(layout.root))
+    _save_graph(layout, graph)
+    return _graph_stats(graph)
+
+
+def update_and_save_graph(
+    layout: RepoLayout, changed_paths: Sequence[str] = ()
+) -> Dict[str, Any]:
+    """Incrementally update dirty graph files and persist the result atomically."""
+
+    from utils.graph.builder import build_graph, update_graph
+
+    if layout.graph.exists():
+        graph = load_graph(layout)
+        graph, update = update_graph(str(layout.root), graph, changed_paths)
+    else:
+        graph = build_graph(str(layout.root))
+        update = {
+            "full_rebuild": True,
+            "reason": "graph_missing",
+            "files_reparsed": len(graph.graph.get("file_hashes") or {}),
+            "files_removed": 0,
+        }
+    _save_graph(layout, graph)
+    return {**_graph_stats(graph), **update}
 
 
 def load_graph(layout: RepoLayout) -> Any:

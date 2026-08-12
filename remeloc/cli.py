@@ -10,10 +10,30 @@ from pathlib import Path
 from typing import Any, Dict, List, Sequence
 
 from remeloc.agent_tasks import discover_opencode_sessions, export_opencode_session
+from remeloc.compiler import review_memory_build
 from remeloc.initialize import VALID_COMPONENTS, initialize_repository
 from remeloc.post_run import run_post_run
-from remeloc.repository import ReMeLocError, RepoLayout, find_repo_root, read_config
-from remeloc.retrieval import commit_expand, commit_search, graph_search, memory_search
+from remeloc.repository import (
+    ReMeLocError,
+    RepoLayout,
+    find_repo_root,
+    load_graph,
+    read_config,
+    update_and_save_graph,
+)
+from remeloc.retrieval import (
+    classify_current_task,
+    commit_expand,
+    commit_search,
+    get_experience,
+    graph_node_source,
+    graph_relation_search,
+    graph_search,
+    graph_symbol_search,
+    historical_case_search,
+    memory_search,
+)
+from remeloc.store import MemoryStore
 
 DEFAULT_COMPONENTS = ["graph", "commit-index", "agent-tasks", "plugin"]
 
@@ -41,6 +61,28 @@ def _parser() -> argparse.ArgumentParser:
     graph.add_argument("--max-depth", type=int, default=2)
     graph.add_argument("--limit", type=int, default=5)
 
+    symbol = sub.add_parser("graph-symbol-search")
+    symbol.add_argument("--query", required=True)
+    symbol.add_argument("--limit", type=int, default=10)
+
+    relation = sub.add_parser("graph-relation-search")
+    relation.add_argument("--symbol", required=True)
+    relation.add_argument("--max-depth", type=int, default=2)
+
+    source = sub.add_parser("graph-node-source")
+    source.add_argument("--node-id", required=True)
+    source.add_argument("--max-lines", type=int, default=80)
+
+    graph_update = sub.add_parser(
+        "graph-update", help="incrementally update changed graph files"
+    )
+    graph_update.add_argument(
+        "--path",
+        action="append",
+        default=[],
+        help="changed repository path; repeat for multiple paths (omit to auto-detect)",
+    )
+
     memory = sub.add_parser("memory-search")
     memory.add_argument("--query", required=True)
     memory.add_argument("--task-type")
@@ -49,6 +91,23 @@ def _parser() -> argparse.ArgumentParser:
 
     commits = sub.add_parser("commit-search")
     commits.add_argument("--query", required=True)
+    classify = sub.add_parser("classify-task")
+    classify.add_argument("--problem-statement", required=True)
+    classify.add_argument("--hints-text", default="")
+
+    experience = sub.add_parser("get-experience")
+    experience.add_argument("--query", required=True)
+    experience.add_argument("--task-type", required=True)
+    experience.add_argument("--subtype", required=True)
+
+    history = sub.add_parser("historical-search")
+    history.add_argument("--query", required=True)
+    history.add_argument("--task-type")
+    history.add_argument("--subtype")
+    history.add_argument("--limit", type=int, default=3)
+    history.add_argument("--include-patch", action="store_true")
+    history.add_argument("--case-id", action="append", default=[])
+
     commits.add_argument("--session-id", required=True)
     commits.add_argument("--limit", type=int, default=8)
 
@@ -58,6 +117,16 @@ def _parser() -> argparse.ArgumentParser:
 
     post = sub.add_parser("post-run")
     post.add_argument("--session-file", required=True, type=Path)
+
+    review = sub.add_parser(
+        "memory-review", help="validate or reject one silent post-run candidate"
+    )
+    review.add_argument("--run-id", required=True)
+    review.add_argument(
+        "--decision", required=True, choices=("validated", "rejected")
+    )
+    review.add_argument("--reviewer", required=True)
+    review.add_argument("--reason", default="")
 
     sub.add_parser("status")
     return parser
@@ -77,7 +146,7 @@ def _parse_components(value: str) -> List[str]:
 
 def _interactive_components() -> List[str]:
     options = [
-        ("1", "graph", "build the original repository code graph"),
+        ("1", "graph", "build the repository code graph (Python/ArkTS/TypeScript)"),
         ("2", "commit-index", "index commit messages and paths only"),
         ("3", "agent-tasks", "select completed agent tasks to convert"),
         ("4", "issue-pr", "import available issue/PR case exports"),
@@ -112,9 +181,7 @@ def _interactive_agent_tasks(layout: RepoLayout) -> List[Path]:
     local = sorted(layout.inbox.glob("*.json")) + sorted(layout.imports.glob("*.json"))
     sessions = discover_opencode_sessions(layout.root)
     if not local and not sessions:
-        print(
-            "No local captures or OpenCode sessions were discovered.", file=sys.stderr
-        )
+        print("No local captures or OpenCode sessions were discovered.", file=sys.stderr)
         return []
     choices: List[Any] = []
     print(
@@ -140,9 +207,7 @@ def _interactive_agent_tasks(layout: RepoLayout) -> List[Path]:
     for token in raw.split(","):
         index = int(token.strip()) - 1
         kind, value = choices[index]
-        selected.append(
-            value if kind == "file" else _write_session_import(layout, value)
-        )
+        selected.append(value if kind == "file" else _write_session_import(layout, value))
     return selected
 
 
@@ -156,8 +221,7 @@ def _run_init(args: argparse.Namespace, layout: RepoLayout) -> Dict[str, Any]:
 
     task_files = [path.resolve() for path in args.agent_task]
     task_files.extend(
-        _write_session_import(layout, session_id)
-        for session_id in args.opencode_session
+        _write_session_import(layout, session_id) for session_id in args.opencode_session
     )
     if "agent-tasks" in components and not args.non_interactive and not task_files:
         layout.create()
@@ -185,10 +249,38 @@ def _status(layout: RepoLayout) -> Dict[str, Any]:
                 "memory_build_runs",
             )
         }
+    graph_status: Dict[str, Any] = {"exists": layout.graph.exists()}
+    if layout.graph.exists():
+        graph = load_graph(layout)
+        graph_status.update(
+            {
+                "schema_version": graph.graph.get("schema_version"),
+                "languages": graph.graph.get("languages") or [],
+                "files": len(graph.graph.get("file_hashes") or {}),
+                "parse_error_files": [
+                    str(node)
+                    for node, attributes in graph.nodes(data=True)
+                    if attributes.get("type") == "file" and attributes.get("parse_error")
+                ],
+                "recovered_parse_files": [
+                    str(node)
+                    for node, attributes in graph.nodes(data=True)
+                    if attributes.get("type") == "file"
+                    and attributes.get("parse_quality") == "recovered"
+                ],
+                "raw_parse_diagnostic_files": [
+                    str(node)
+                    for node, attributes in graph.nodes(data=True)
+                    if attributes.get("type") == "file"
+                    and attributes.get("raw_parse_error")
+                ],
+            }
+        )
     return {
         "root": str(layout.root),
         "config": config,
         "graph_exists": layout.graph.exists(),
+        "graph": graph_status,
         "counts": counts,
     }
 
@@ -202,6 +294,8 @@ def run(arguments: Sequence[str] = ()) -> Dict[str, Any]:
         return graph_search(
             layout, args.query, max_depth=args.max_depth, max_results=args.limit
         )
+    if args.command == "graph-update":
+        return update_and_save_graph(layout, args.path)
     if args.command == "memory-search":
         return memory_search(
             layout,
@@ -210,12 +304,47 @@ def run(arguments: Sequence[str] = ()) -> Dict[str, Any]:
             subtype=args.subtype,
             limit=args.limit,
         )
+    if args.command == "graph-symbol-search":
+        return graph_symbol_search(layout, args.query, max_results=args.limit)
+    if args.command == "graph-relation-search":
+        return graph_relation_search(layout, args.symbol, max_depth=args.max_depth)
+    if args.command == "graph-node-source":
+        return graph_node_source(layout, args.node_id, max_lines=args.max_lines)
+    if args.command == "classify-task":
+        return classify_current_task(args.problem_statement, args.hints_text)
+    if args.command == "get-experience":
+        return get_experience(
+            layout,
+            args.query,
+            task_type=args.task_type,
+            subtype=args.subtype,
+        )
+    if args.command == "historical-search":
+        return historical_case_search(
+            layout,
+            args.query,
+            task_type=args.task_type,
+            subtype=args.subtype,
+            limit=args.limit,
+            include_patch=args.include_patch,
+            case_ids=args.case_id,
+        )
     if args.command == "commit-search":
         return commit_search(layout, args.query, args.session_id, limit=args.limit)
     if args.command == "commit-expand":
         return commit_expand(layout, args.sha, args.session_id)
     if args.command == "post-run":
         return run_post_run(layout, args.session_file.resolve())
+    if args.command == "memory-review":
+        store = MemoryStore(layout.database)
+        store.initialize()
+        return review_memory_build(
+            store=store,
+            run_id=args.run_id,
+            decision=args.decision,
+            reviewer=args.reviewer,
+            reason=args.reason,
+        )
     if args.command == "status":
         return _status(layout)
     raise AssertionError(args.command)
@@ -228,10 +357,7 @@ def main() -> None:
         if result.get("ok") is False:
             raise SystemExit(1)
     except (ReMeLocError, FileNotFoundError, ValueError, IndexError) as error:
-        print(
-            json.dumps({"ok": False, "error": str(error)}, ensure_ascii=False),
-            file=sys.stderr,
-        )
+        print(json.dumps({"ok": False, "error": str(error)}, ensure_ascii=False), file=sys.stderr)
         raise SystemExit(2) from error
 
 

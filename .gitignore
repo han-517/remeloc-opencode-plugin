@@ -1,15 +1,32 @@
-.DS_Store
-.venv/
+# Python
 __pycache__/
 *.py[cod]
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-.coverage
-htmlcov/
-build/
-dist/
 *.egg-info/
-node_modules/
-*.log
+.venv/
+dist/
+build/
+
+# Tool caches and local configuration
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.vscode/
+.idea/
+.env
+.env.*
+
+# ReMeLoc/OpenCode state generated inside a target repository
 .remeloc/
+.opencode/
+*.db
+*.db-journal
+*.log
+
+# Local validation and research material (not part of the plugin release)
+/benchmarks/
+/docs/
+/opencode-plugin/
+/scripts/
+/tests/
+*.tmp-new
+remeloc/assets/*.js

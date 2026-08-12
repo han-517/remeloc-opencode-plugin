@@ -112,8 +112,11 @@ def run_post_run(layout: RepoLayout, session_file: Path) -> Dict[str, Any]:
             )
 
         episodes = decompose_agent_task(task, layout.root)
-        max_structural = int(
-            config.get("agent_tasks", {}).get("max_structural_per_task", 15)
+        max_structural = min(
+            5,
+            int(
+                config.get("agent_tasks", {}).get("max_structural_per_task", 5)
+            ),
         )
         remaining = max_structural
         for episode in episodes:
@@ -123,6 +126,7 @@ def run_post_run(layout: RepoLayout, session_file: Path) -> Dict[str, Any]:
                 case=case,
                 graph=graph,
                 max_structural=max(0, remaining),
+                publication_status="draft",
             )
             remaining -= len(built.structural_memory_ids)
             _merge_build(log, built.to_dict())
@@ -143,7 +147,9 @@ def run_post_run(layout: RepoLayout, session_file: Path) -> Dict[str, Any]:
                 continue
             seen_commits.add(sha)
             candidate = store.get_commit_candidate(sha)
-            if candidate is None or candidate.get("memory_created"):
+            if candidate is None or store.has_validated_commit_conversion(
+                sha, task_type, subtype
+            ):
                 log["skipped"].append(
                     {
                         "kind": "commit",
@@ -169,9 +175,10 @@ def run_post_run(layout: RepoLayout, session_file: Path) -> Dict[str, Any]:
                 case=commit_case,
                 graph=graph,
                 max_structural=max(0, remaining),
+                publication_status="draft",
             )
             remaining -= len(built.structural_memory_ids)
-            store.mark_commit_memory_created(sha)
+
             _merge_build(log, built.to_dict())
 
         store.record_agent_task_import(
@@ -190,7 +197,7 @@ def run_post_run(layout: RepoLayout, session_file: Path) -> Dict[str, Any]:
             {
                 "run_id": run_id,
                 "session_id": task.session_id,
-                "status": log["status"],
+                "status": "draft",
                 "started_at": started_at,
                 "finished_at": log["finished_at"],
                 "input": {
@@ -201,7 +208,13 @@ def run_post_run(layout: RepoLayout, session_file: Path) -> Dict[str, Any]:
                 "error": "",
             }
         )
-        return {"ok": True, "run_id": run_id, "log": str(path), **log["generated"]}
+        return {
+            "ok": True,
+            "run_id": run_id,
+            "review_status": "draft",
+            "log": str(path),
+            **log["generated"],
+        }
     except Exception as error:
         log["status"] = "failed"
         log["finished_at"] = _now()
