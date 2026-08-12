@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS historical_cases (
     task_type TEXT NOT NULL,
     subtype TEXT NOT NULL,
     task_text TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'draft',
     payload_json TEXT NOT NULL
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS historical_cases_fts USING fts5(
@@ -72,6 +73,7 @@ CREATE TABLE IF NOT EXISTS structural_memories (
     task_type TEXT NOT NULL,
     subtype TEXT NOT NULL,
     content_hash TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'draft',
     payload_json TEXT NOT NULL,
     UNIQUE(repo_fingerprint, owner_node_id, content_hash)
 );
@@ -109,6 +111,23 @@ CREATE TABLE IF NOT EXISTS memory_build_runs (
     output_json TEXT NOT NULL,
     error TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS memory_build_reviews (
+    run_id TEXT PRIMARY KEY,
+    decision TEXT NOT NULL,
+    reviewer TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    reviewed_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS commit_memory_conversions (
+    sha TEXT NOT NULL,
+    task_type TEXT NOT NULL,
+    subtype TEXT NOT NULL,
+    evidence_version TEXT NOT NULL,
+    status TEXT NOT NULL,
+    PRIMARY KEY(sha, task_type, subtype, evidence_version)
+);
 """
 
 
@@ -136,6 +155,16 @@ class MemoryStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self._connect()) as connection:
             connection.executescript(SCHEMA)
+            for table in ("historical_cases", "structural_memories"):
+                columns = {
+                    str(row[1])
+                    for row in connection.execute(f"PRAGMA table_info({table})")
+                }
+                if "status" not in columns:
+                    connection.execute(
+                        f"ALTER TABLE {table} ADD COLUMN status TEXT NOT NULL "
+                        "DEFAULT 'draft'"
+                    )
             connection.commit()
 
     def set_metadata(self, key: str, value: str) -> None:
@@ -153,6 +182,122 @@ class MemoryStore:
                 "SELECT value FROM metadata WHERE key = ?", (key,)
             ).fetchone()
         return None if row is None else str(row["value"])
+
+    def rekey_repository(self, old: str, new: str) -> Dict[str, int]:
+        """Atomically migrate published/draft memory to a stable repository key."""
+
+        counts = {
+            "historical_cases": 0,
+            "historical_memories": 0,
+            "structural_memories": 0,
+            "imported_agent_tasks": 0,
+        }
+        if not old or old == new:
+            return counts
+        with closing(self._connect()) as connection:
+            for row in connection.execute(
+                "SELECT case_id, payload_json FROM historical_cases "
+                "WHERE repo_fingerprint = ?",
+                (old,),
+            ).fetchall():
+                payload = json.loads(row["payload_json"])
+                payload["repo_fingerprint"] = new
+                connection.execute(
+                    "UPDATE historical_cases SET repo_fingerprint = ?, "
+                    "payload_json = ? WHERE case_id = ?",
+                    (new, json.dumps(payload, ensure_ascii=False), row["case_id"]),
+                )
+                counts["historical_cases"] += 1
+
+            for row in connection.execute(
+                "SELECT * FROM historical_memories WHERE repo_fingerprint = ?",
+                (old,),
+            ).fetchall():
+                new_key = f"{new}:{row['task_type']}:{row['subtype']}"
+                existing = connection.execute(
+                    "SELECT * FROM historical_memories WHERE memory_key = ?",
+                    (new_key,),
+                ).fetchone()
+                old_ids = json.loads(row["evidence_case_ids_json"])
+                content = str(row["content"]).replace(old, new)
+                if existing is None:
+                    connection.execute(
+                        "UPDATE historical_memories SET memory_key = ?, "
+                        "repo_fingerprint = ?, content = ? WHERE memory_key = ?",
+                        (new_key, new, content, row["memory_key"]),
+                    )
+                else:
+                    existing_ids = json.loads(existing["evidence_case_ids_json"])
+                    evidence_ids = list(dict.fromkeys([*existing_ids, *old_ids]))
+                    use_old = str(row["last_updated"]) > str(existing["last_updated"])
+                    merged_content = content if use_old else str(existing["content"])
+                    merged_status = (
+                        "validated"
+                        if "validated" in {row["status"], existing["status"]}
+                        else str(existing["status"])
+                    )
+                    connection.execute(
+                        "UPDATE historical_memories SET content = ?, "
+                        "evidence_case_ids_json = ?, status = ?, last_updated = ? "
+                        "WHERE memory_key = ?",
+                        (
+                            merged_content,
+                            json.dumps(evidence_ids, ensure_ascii=False),
+                            merged_status,
+                            max(str(row["last_updated"]), str(existing["last_updated"])),
+                            new_key,
+                        ),
+                    )
+                    connection.execute(
+                        "DELETE FROM historical_memories WHERE memory_key = ?",
+                        (row["memory_key"],),
+                    )
+                counts["historical_memories"] += 1
+
+            for row in connection.execute(
+                "SELECT * FROM structural_memories WHERE repo_fingerprint = ?",
+                (old,),
+            ).fetchall():
+                payload = json.loads(row["payload_json"])
+                payload["repo_fingerprint"] = new
+                existing = connection.execute(
+                    "SELECT memory_id, status, payload_json FROM structural_memories "
+                    "WHERE repo_fingerprint = ? AND owner_node_id = ? "
+                    "AND content_hash = ?",
+                    (new, row["owner_node_id"], row["content_hash"]),
+                ).fetchone()
+                if existing is not None and existing["memory_id"] != row["memory_id"]:
+                    if row["status"] == "validated" and existing["status"] != "validated":
+                        existing_payload = json.loads(existing["payload_json"])
+                        existing_payload["status"] = "validated"
+                        connection.execute(
+                            "UPDATE structural_memories SET status = 'validated', "
+                            "payload_json = ? WHERE memory_id = ?",
+                            (
+                                json.dumps(existing_payload, ensure_ascii=False),
+                                existing["memory_id"],
+                            ),
+                        )
+                    connection.execute(
+                        "DELETE FROM structural_memories WHERE memory_id = ?",
+                        (row["memory_id"],),
+                    )
+                else:
+                    connection.execute(
+                        "UPDATE structural_memories SET repo_fingerprint = ?, "
+                        "payload_json = ? WHERE memory_id = ?",
+                        (new, json.dumps(payload, ensure_ascii=False), row["memory_id"]),
+                    )
+                counts["structural_memories"] += 1
+
+            cursor = connection.execute(
+                "UPDATE imported_agent_tasks SET repo_fingerprint = ? "
+                "WHERE repo_fingerprint = ?",
+                (new, old),
+            )
+            counts["imported_agent_tasks"] = max(cursor.rowcount, 0)
+            connection.commit()
+        return counts
 
     def replace_commit_candidates(self, commits: Sequence[Dict[str, Any]]) -> None:
         """Refresh the lightweight commit-message index; create no memory."""
@@ -195,21 +340,66 @@ class MemoryStore:
         self, query: str, limit: int = 8
     ) -> List[Dict[str, Any]]:
         fts = _fts_query(query)
-        if not fts:
-            return []
+        terms = re.findall(
+            r"[a-z0-9_./:-]{3,}|[\u3400-\u9fff]{2,}",
+            query.lower(),
+        )
         with closing(self._connect()) as connection:
-            rows = connection.execute(
-                """
-                SELECT c.*, bm25(commit_candidates_fts) AS rank
-                FROM commit_candidates_fts
-                JOIN commit_candidates c USING(sha)
-                WHERE commit_candidates_fts MATCH ?
-                ORDER BY rank
-                LIMIT ?
-                """,
-                (fts, limit),
-            ).fetchall()
-        return [self._commit_row(row) for row in rows]
+            rows = []
+            if fts:
+                rows = connection.execute(
+                    """
+                    SELECT c.*, bm25(commit_candidates_fts) AS rank
+                    FROM commit_candidates_fts
+                    JOIN commit_candidates c USING(sha)
+                    WHERE commit_candidates_fts MATCH ?
+                    ORDER BY rank
+                    LIMIT ?
+                    """,
+                    (fts, limit),
+                ).fetchall()
+            fallback_rows = []
+            if terms:
+                haystack = "lower(subject || ' ' || body || ' ' || files_json)"
+                where = " OR ".join(f"{haystack} LIKE ?" for _ in terms)
+                fallback_rows = connection.execute(
+                    f"SELECT c.*, 0.0 AS rank FROM commit_candidates c "
+                    f"WHERE {where} ORDER BY authored_at DESC LIMIT ?",
+                    [
+                        *(f"%{term}%" for term in terms),
+                        max(limit * 20, 200),
+                    ],
+                ).fetchall()
+
+        ranked: Dict[str, tuple[tuple[int, float, str], Dict[str, Any]]] = {}
+        for row in [*rows, *fallback_rows]:
+            candidate = self._commit_row(row)
+            subject = str(candidate.get("subject") or "").lower()
+            searchable = " ".join(
+                [
+                    subject,
+                    str(candidate.get("body") or "").lower(),
+                    " ".join(candidate.get("files") or []).lower(),
+                ]
+            )
+            lexical_score = sum(
+                3 if term in subject else 1 if term in searchable else 0
+                for term in terms
+            )
+            key = (
+                lexical_score,
+                -float(candidate.get("rank") or 0.0),
+                str(candidate.get("authored_at") or ""),
+            )
+            current = ranked.get(candidate["sha"])
+            if current is None or key > current[0]:
+                ranked[candidate["sha"]] = (key, candidate)
+        return [
+            candidate
+            for _, candidate in sorted(
+                ranked.values(), key=lambda item: item[0], reverse=True
+            )[:limit]
+        ]
 
     def get_commit_candidate(self, sha: str) -> Optional[Dict[str, Any]]:
         with closing(self._connect()) as connection:
@@ -234,6 +424,24 @@ class MemoryStore:
             )
             connection.commit()
 
+    def memory_inventory(self, status: str = "validated") -> Dict[str, int]:
+        """Return usable memory counts for agent-side cold-store decisions."""
+
+        tables = (
+            "historical_cases",
+            "historical_memories",
+            "structural_memories",
+        )
+        with closing(self._connect()) as connection:
+            return {
+                table: int(
+                    connection.execute(
+                        f"SELECT COUNT(*) FROM {table} WHERE status = ?", (status,)
+                    ).fetchone()[0]
+                )
+                for table in tables
+            }
+
     def upsert_historical_case(self, case: HistoricalCase) -> None:
         payload = json.dumps(case.to_dict(), ensure_ascii=False)
         with closing(self._connect()) as connection:
@@ -241,12 +449,13 @@ class MemoryStore:
                 """
                 INSERT INTO historical_cases(
                     case_id, source_type, repo_fingerprint, created_at,
-                    task_type, subtype, task_text, payload_json
-                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+                    task_type, subtype, task_text, status, payload_json
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(case_id) DO UPDATE SET
                     task_type=excluded.task_type,
                     subtype=excluded.subtype,
                     task_text=excluded.task_text,
+                    status=excluded.status,
                     payload_json=excluded.payload_json
                 """,
                 (
@@ -257,6 +466,7 @@ class MemoryStore:
                     case.task_type,
                     case.subtype,
                     case.task_text,
+                    case.status,
                     payload,
                 ),
             )
@@ -281,12 +491,14 @@ class MemoryStore:
     def get_historical_case(self, case_id: str) -> Optional[HistoricalCase]:
         with closing(self._connect()) as connection:
             row = connection.execute(
-                "SELECT payload_json FROM historical_cases WHERE case_id = ?",
+                "SELECT payload_json, status FROM historical_cases WHERE case_id = ?",
                 (case_id,),
             ).fetchone()
         if row is None:
             return None
-        return HistoricalCase.from_dict(json.loads(row["payload_json"]))
+        payload = json.loads(row["payload_json"])
+        payload["status"] = row["status"]
+        return HistoricalCase.from_dict(payload)
 
     def search_historical_cases(
         self, query: str, limit: int = 8
@@ -301,6 +513,7 @@ class MemoryStore:
                 FROM historical_cases_fts
                 JOIN historical_cases c USING(case_id)
                 WHERE historical_cases_fts MATCH ?
+                  AND c.status = 'validated'
                 ORDER BY bm25(historical_cases_fts)
                 LIMIT ?
                 """,
@@ -310,6 +523,30 @@ class MemoryStore:
             HistoricalCase.from_dict(json.loads(row["payload_json"])) for row in rows
         ]
 
+    def list_historical_cases(
+        self,
+        repo_fingerprint: str,
+        task_type: str,
+        subtype: str,
+        status: str = "validated",
+    ) -> List[HistoricalCase]:
+        with closing(self._connect()) as connection:
+            rows = connection.execute(
+                """
+                SELECT payload_json, status FROM historical_cases
+                WHERE repo_fingerprint = ? AND task_type = ? AND subtype = ?
+                  AND status = ?
+                ORDER BY created_at, case_id
+                """,
+                (repo_fingerprint, task_type, subtype, status),
+            ).fetchall()
+        cases: List[HistoricalCase] = []
+        for row in rows:
+            payload = json.loads(row["payload_json"])
+            payload["status"] = row["status"]
+            cases.append(HistoricalCase.from_dict(payload))
+        return cases
+
     def get_historical_memory(
         self, repo_fingerprint: str, task_type: str, subtype: str
     ) -> Optional[HistoricalMemory]:
@@ -318,6 +555,7 @@ class MemoryStore:
                 """
                 SELECT * FROM historical_memories
                 WHERE repo_fingerprint = ? AND task_type = ? AND subtype = ?
+                  AND status = 'validated'
                 """,
                 (repo_fingerprint, task_type, subtype),
             ).fetchone()
@@ -360,10 +598,17 @@ class MemoryStore:
             )
             connection.commit()
 
-    def list_historical_memories(self) -> List[HistoricalMemory]:
+    def list_historical_memories(
+        self, status: Optional[str] = None
+    ) -> List[HistoricalMemory]:
         with closing(self._connect()) as connection:
+            query = "SELECT * FROM historical_memories"
+            parameters: List[Any] = []
+            if status is not None:
+                query += " WHERE status = ?"
+                parameters.append(status)
             rows = connection.execute(
-                "SELECT * FROM historical_memories ORDER BY task_type, subtype"
+                query + " ORDER BY task_type, subtype", parameters
             ).fetchall()
         return [
             HistoricalMemory(
@@ -378,14 +623,34 @@ class MemoryStore:
             for row in rows
         ]
 
+    def delete_historical_memory(
+        self, repo_fingerprint: str, task_type: str, subtype: str
+    ) -> None:
+        with closing(self._connect()) as connection:
+            connection.execute(
+                """
+                DELETE FROM historical_memories
+                WHERE repo_fingerprint = ? AND task_type = ? AND subtype = ?
+                """,
+                (repo_fingerprint, task_type, subtype),
+            )
+            connection.commit()
+
+    def set_historical_case_status(self, case_id: str, status: str) -> None:
+        case = self.get_historical_case(case_id)
+        if case is None:
+            return
+        case.status = status
+        self.upsert_historical_case(case)
+
     def upsert_structural_memory(self, memory: StructuralMemory) -> bool:
         with closing(self._connect()) as connection:
             cursor = connection.execute(
                 """
                 INSERT OR IGNORE INTO structural_memories(
                     memory_id, repo_fingerprint, owner_node_id, source_id,
-                    task_type, subtype, content_hash, payload_json
-                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+                    task_type, subtype, content_hash, status, payload_json
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     memory.memory_id,
@@ -395,6 +660,7 @@ class MemoryStore:
                     memory.task_type,
                     memory.subtype,
                     memory.content_hash,
+                    memory.status,
                     json.dumps(memory.to_dict(), ensure_ascii=False),
                 ),
             )
@@ -403,19 +669,48 @@ class MemoryStore:
         return inserted
 
     def list_structural_memories(
-        self, repo_fingerprint: str, owner_node_id: Optional[str] = None
+        self,
+        repo_fingerprint: str,
+        owner_node_id: Optional[str] = None,
+        status: str = "validated",
     ) -> List[StructuralMemory]:
         query = (
-            "SELECT payload_json FROM structural_memories WHERE repo_fingerprint = ?"
+            "SELECT payload_json, status FROM structural_memories "
+            "WHERE repo_fingerprint = ?"
         )
         parameters: List[Any] = [repo_fingerprint]
         if owner_node_id is not None:
             query += " AND owner_node_id = ?"
             parameters.append(owner_node_id)
-        query += " ORDER BY owner_node_id, memory_id"
+        query += " AND status = ? ORDER BY owner_node_id, memory_id"
+        parameters.append(status)
         with closing(self._connect()) as connection:
             rows = connection.execute(query, parameters).fetchall()
-        return [StructuralMemory(**json.loads(row["payload_json"])) for row in rows]
+        memories: List[StructuralMemory] = []
+        for row in rows:
+            payload = json.loads(row["payload_json"])
+            payload["status"] = row["status"]
+            memories.append(StructuralMemory(**payload))
+        return memories
+
+    def set_structural_memory_status(self, memory_id: str, status: str) -> None:
+        with closing(self._connect()) as connection:
+            row = connection.execute(
+                "SELECT payload_json FROM structural_memories WHERE memory_id = ?",
+                (memory_id,),
+            ).fetchone()
+            if row is None:
+                return
+            payload = json.loads(row["payload_json"])
+            payload["status"] = status
+            connection.execute(
+                """
+                UPDATE structural_memories SET status = ?, payload_json = ?
+                WHERE memory_id = ?
+                """,
+                (status, json.dumps(payload, ensure_ascii=False), memory_id),
+            )
+            connection.commit()
 
     def record_agent_task_import(
         self,
@@ -524,4 +819,93 @@ class MemoryStore:
                     record.get("error", ""),
                 ),
             )
+            connection.commit()
+    def get_build_run(self, run_id: str) -> Optional[Dict[str, Any]]:
+        with closing(self._connect()) as connection:
+            row = connection.execute(
+                "SELECT * FROM memory_build_runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+        if row is None:
+            return None
+        result = dict(row)
+        result["input"] = json.loads(result.pop("input_json"))
+        result["output"] = json.loads(result.pop("output_json"))
+        return result
+
+    def get_build_review(self, run_id: str) -> Optional[Dict[str, str]]:
+        with closing(self._connect()) as connection:
+            row = connection.execute(
+                "SELECT * FROM memory_build_reviews WHERE run_id = ?", (run_id,)
+            ).fetchone()
+        return None if row is None else {
+            key: str(value) for key, value in dict(row).items()
+        }
+
+    def record_build_review(
+        self,
+        *,
+        run_id: str,
+        decision: str,
+        reviewer: str,
+        reason: str,
+        reviewed_at: str,
+    ) -> None:
+        with closing(self._connect()) as connection:
+            connection.execute(
+                """
+                INSERT INTO memory_build_reviews(
+                    run_id, decision, reviewer, reason, reviewed_at
+                ) VALUES(?, ?, ?, ?, ?)
+                """,
+                (run_id, decision, reviewer, reason, reviewed_at),
+            )
+            connection.execute(
+                """
+                UPDATE memory_build_runs SET status = ?, finished_at = ?
+                WHERE run_id = ?
+                """,
+                (decision, reviewed_at, run_id),
+            )
+            connection.commit()
+
+    def has_validated_commit_conversion(
+        self, sha: str, task_type: str, subtype: str
+    ) -> bool:
+        with closing(self._connect()) as connection:
+            row = connection.execute(
+                """
+                SELECT 1 FROM commit_memory_conversions
+                WHERE sha = ? AND task_type = ? AND subtype = ?
+                  AND status = 'validated'
+                LIMIT 1
+                """,
+                (sha, task_type, subtype),
+            ).fetchone()
+        return row is not None
+
+    def record_commit_conversion(
+        self,
+        *,
+        sha: str,
+        task_type: str,
+        subtype: str,
+        evidence_version: str,
+        status: str,
+    ) -> None:
+        with closing(self._connect()) as connection:
+            connection.execute(
+                """
+                INSERT INTO commit_memory_conversions(
+                    sha, task_type, subtype, evidence_version, status
+                ) VALUES(?, ?, ?, ?, ?)
+                ON CONFLICT(sha, task_type, subtype, evidence_version)
+                DO UPDATE SET status = excluded.status
+                """,
+                (sha, task_type, subtype, evidence_version, status),
+            )
+            if status == "validated":
+                connection.execute(
+                    "UPDATE commit_candidates SET memory_created = 1 WHERE sha = ?",
+                    (sha,),
+                )
             connection.commit()

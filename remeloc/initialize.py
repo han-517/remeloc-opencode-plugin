@@ -8,7 +8,7 @@ import shutil
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Sequence
 
-from remeloc.compiler import compile_case
+from remeloc.compiler import compile_case, review_memory_build
 from remeloc.git_history import scan_commit_candidates
 from remeloc.models import HistoricalCase
 from remeloc.post_run import run_post_run
@@ -16,7 +16,10 @@ from remeloc.repository import (
     RepoLayout,
     build_and_save_graph,
     default_config,
+    legacy_repo_fingerprint,
     load_graph,
+    repositories_share_history,
+    repository_identity,
     write_config,
 )
 from remeloc.store import MemoryStore
@@ -44,9 +47,41 @@ def initialize_repository(
     write_config(layout, config)
     store = MemoryStore(layout.database)
     store.initialize()
+    previous_fingerprint = store.get_metadata("repo_fingerprint")
+    current_identity = repository_identity(layout.root)
+    previous_identity = store.get_metadata("repository_identity")
+    previous_root_value = store.get_metadata("repository_root")
+    migration: Dict[str, Any] = {}
+    if previous_fingerprint and previous_fingerprint != config["repo_fingerprint"]:
+        verified = previous_identity == current_identity
+        candidates = [layout.root]
+        if previous_root_value:
+            candidates.append(Path(previous_root_value))
+        for candidate in candidates:
+            if verified or not candidate.exists():
+                continue
+            try:
+                legacy_matches = (
+                    legacy_repo_fingerprint(candidate) == previous_fingerprint
+                )
+                verified = legacy_matches and (
+                    repository_identity(candidate) == current_identity
+                    or repositories_share_history(candidate, layout.root)
+                )
+            except (OSError, RuntimeError):
+                continue
+        if verified:
+            migration = {
+                "from": previous_fingerprint,
+                "to": config["repo_fingerprint"],
+                **store.rekey_repository(
+                    previous_fingerprint, config["repo_fingerprint"]
+                ),
+            }
     for key, value in (
         ("schema_version", "1"),
         ("repo_fingerprint", config["repo_fingerprint"]),
+        ("repository_identity", current_identity),
         ("repository_root", str(layout.root)),
     ):
         store.set_metadata(key, value)
@@ -55,6 +90,8 @@ def initialize_repository(
         "root": str(layout.root),
         "components": list(components),
         "repo_fingerprint": config["repo_fingerprint"],
+        "repository_identity": current_identity,
+        "repository_migration": migration,
     }
     if "graph" in components:
         result["graph"] = build_and_save_graph(layout)
@@ -70,7 +107,18 @@ def initialize_repository(
     if "agent-tasks" in components:
         imports = []
         for path in agent_task_files:
-            imports.append(run_post_run(layout, path.resolve()))
+            built = run_post_run(layout, path.resolve())
+            if built.get("ok") and built.get("run_id") and not built.get("skipped"):
+                built["review"] = review_memory_build(
+                    store=store,
+                    run_id=str(built["run_id"]),
+                    decision="validated",
+                    reviewer="user-selected-init",
+                    reason=(
+                        "user explicitly selected this completed Agent Task during init"
+                    ),
+                )
+            imports.append(built)
         result["agent_tasks"] = imports
     if "issue-pr" in components:
         result["issue_pr"] = import_issue_pr_files(layout, issue_pr_files)
@@ -79,8 +127,8 @@ def initialize_repository(
 
 def install_opencode_plugin(layout: RepoLayout) -> Dict[str, str]:
     source_candidates = [
-        Path(__file__).resolve().parent.parent / "opencode-plugin" / "remeloc.ts",
         Path(__file__).resolve().parent / "assets" / "remeloc.ts",
+        Path(__file__).resolve().parent.parent / "opencode-plugin" / "remeloc.ts",
     ]
     source = next((path for path in source_candidates if path.exists()), None)
     if source is None:

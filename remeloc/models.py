@@ -29,6 +29,7 @@ class HistoricalCase:
     changed_symbols: List[str] = field(default_factory=list)
     patch_surface: List[str] = field(default_factory=list)
     patch: str = ""
+    status: str = "draft"
     commit_shas: List[str] = field(default_factory=list)
     source_session_id: Optional[str] = None
     source_episode_id: Optional[str] = None
@@ -75,6 +76,7 @@ class StructuralMemory:
     subtype: str
     summary: str
     how_to_extend: str
+    status: str = "draft"
     check_nodes: List[str] = field(default_factory=list)
     source_commit_shas: List[str] = field(default_factory=list)
     content_hash: str = ""

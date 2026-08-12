@@ -26,37 +26,29 @@ def classify_task(text: str) -> Tuple[str, str]:
     """Conservative engineering fallback for the paper taxonomy."""
 
     lowered = text.lower()
-    feature_action = bool(
-        re.search(r"\b(implement|introduce|support|expose)\b", lowered)
-        or re.search(
-            r"\badd\s+(?!(?:(?:an?|the)\s+)?(?:unit\s+)?"
-            r"(?:tests?|documentation|docs?|readme|examples?)\b)",
-            lowered,
-        )
-    )
     top_rules = [
         ("security", ("security", "vulnerability", "cve", "permission leak")),
-        ("performance", ("performance", "faster", "latency", "memory usage")),
         ("documentation", ("documentation", "readme", "docs", "example")),
         ("test", ("test only", "add tests", "test coverage")),
         ("refactor", ("refactor", "cleanup", "restructure")),
-        ("bug_fix", ("fix", "bug", "regression", "incorrect", "crash", "error")),
+        (
+            "bug_fix",
+            (
+                "fix", "bug", "regression", "incorrect", "crash", "error",
+                "causes a ", "causes the ", "fails to ", "does not ",
+                "doesn't ", "loses ", "unnecessary ", "unexpected ",
+                "visible flash", "workaround",
+            ),
+        ),
+        ("performance", ("performance", "faster", "latency", "memory usage")),
     ]
     task_type = "feature_request"
     for label, terms in top_rules:
         if any(term in lowered for term in terms):
-            if feature_action and label in {"documentation", "test"}:
-                continue
             task_type = label
             break
     if task_type != "feature_request":
         return task_type, "general"
-
-    if re.search(
-        r"\b(?:implement|introduce|add|expose)\s+`?[a-z_][a-z0-9_]*\s*\(",
-        lowered,
-    ):
-        return task_type, "api_new"
 
     subtype_rules = [
         ("plugin_extension", ("plugin", "hook", "middleware", "extension point")),
@@ -106,16 +98,53 @@ def episode_to_case(episode: TaskEpisode) -> HistoricalCase:
     )
 
 
+def _publish_historical_projection(
+    store: MemoryStore,
+    repo_fingerprint: str,
+    task_type: str,
+    subtype: str,
+) -> Optional[HistoricalMemory]:
+    """Rebuild the published note only from externally validated evidence."""
+
+    evidence = store.list_historical_cases(
+        repo_fingerprint, task_type, subtype, status="validated"
+    )
+    if not evidence:
+        store.delete_historical_memory(repo_fingerprint, task_type, subtype)
+        return None
+    memory = HistoricalMemory(
+        repo_fingerprint=repo_fingerprint,
+        task_type=task_type,
+        subtype=subtype,
+        content=render_historical_memory(
+            repo_fingerprint,
+            task_type,
+            subtype,
+            evidence,
+            status="validated",
+        ),
+        evidence_case_ids=[case.case_id for case in evidence],
+        status="validated",
+        last_updated=utc_now(),
+    )
+    store.upsert_historical_memory(memory)
+    return memory
+
+
 def compile_case(
     *,
     store: MemoryStore,
     case: HistoricalCase,
     graph: Optional[Any] = None,
-    max_structural: int = 15,
+    max_structural: int = 5,
+    publication_status: str = "validated",
 ) -> MemoryBuildResult:
-    """Update one Historical Memory and zero-to-many Structural Memories."""
+    """Compile evidence without exposing an unvalidated post-run candidate."""
 
+    if publication_status not in {"draft", "validated"}:
+        raise ValueError(f"unsupported publication status: {publication_status}")
     result = MemoryBuildResult(source_id=case.case_id)
+    case.status = publication_status
     store.upsert_historical_case(case)
     result.historical_case_ids.append(case.case_id)
     result.reads.append(
@@ -123,36 +152,20 @@ def compile_case(
             "kind": "historical_case",
             "id": case.case_id,
             "source_type": case.source_type,
+            "status": publication_status,
         }
     )
 
-    existing = store.get_historical_memory(
-        case.repo_fingerprint, case.task_type, case.subtype
-    )
-    evidence_ids = list(existing.evidence_case_ids) if existing else []
-    if case.case_id not in evidence_ids:
-        evidence_ids.append(case.case_id)
-    evidence = [
-        found
-        for found in (store.get_historical_case(case_id) for case_id in evidence_ids)
-        if found is not None
-    ]
-    memory = HistoricalMemory(
-        repo_fingerprint=case.repo_fingerprint,
-        task_type=case.task_type,
-        subtype=case.subtype,
-        content=render_historical_memory(
-            case.repo_fingerprint, case.task_type, case.subtype, evidence
-        ),
-        evidence_case_ids=evidence_ids,
-        status="draft",
-        last_updated=utc_now(),
-    )
-    store.upsert_historical_memory(memory)
-    result.historical_memory_keys.append(memory.memory_key)
+    memory_key = f"{case.repo_fingerprint}:{case.task_type}:{case.subtype}"
+    result.historical_memory_keys.append(memory_key)
+    if publication_status == "validated":
+        _publish_historical_projection(
+            store, case.repo_fingerprint, case.task_type, case.subtype
+        )
 
     structural = structural_memories_from_case(case, graph=graph, limit=max_structural)
     for item in structural:
+        item.status = publication_status
         if store.upsert_structural_memory(item):
             result.structural_memory_ids.append(item.memory_id)
         else:
@@ -166,11 +179,88 @@ def compile_case(
     return result
 
 
+def review_memory_build(
+    *,
+    store: MemoryStore,
+    run_id: str,
+    decision: str,
+    reviewer: str,
+    reason: str = "",
+) -> Dict[str, Any]:
+    """Validate or reject one silent post-run build without a new memory layer."""
+
+    if decision not in {"validated", "rejected"}:
+        raise ValueError("decision must be validated or rejected")
+    build = store.get_build_run(run_id)
+    if build is None:
+        raise ValueError(f"memory build run not found: {run_id}")
+    previous = store.get_build_review(run_id)
+    if previous is not None:
+        if previous["decision"] != decision:
+            raise ValueError(
+                f"memory build {run_id} was already {previous['decision']}"
+            )
+        return {"ok": True, "idempotent": True, **previous}
+
+    output = build.get("output") or {}
+    case_ids = list(output.get("historical_cases") or [])
+    structural_ids = list(output.get("structural_memories") or [])
+    affected: Set[Tuple[str, str, str]] = set()
+    cases: List[HistoricalCase] = []
+    for case_id in case_ids:
+        case = store.get_historical_case(str(case_id))
+        if case is None:
+            continue
+        cases.append(case)
+        affected.add((case.repo_fingerprint, case.task_type, case.subtype))
+        store.set_historical_case_status(case.case_id, decision)
+    for memory_id in structural_ids:
+        store.set_structural_memory_status(str(memory_id), decision)
+
+    published_keys: List[str] = []
+    if decision == "validated":
+        for repo_fingerprint, task_type, subtype in sorted(affected):
+            memory = _publish_historical_projection(
+                store, repo_fingerprint, task_type, subtype
+            )
+            if memory is not None:
+                published_keys.append(memory.memory_key)
+        for case in cases:
+            for sha in case.commit_shas:
+                store.record_commit_conversion(
+                    sha=sha,
+                    task_type=case.task_type,
+                    subtype=case.subtype,
+                    evidence_version=case.case_id,
+                    status="validated",
+                )
+
+    reviewed_at = utc_now()
+    store.record_build_review(
+        run_id=run_id,
+        decision=decision,
+        reviewer=reviewer,
+        reason=reason,
+        reviewed_at=reviewed_at,
+    )
+    return {
+        "ok": True,
+        "run_id": run_id,
+        "decision": decision,
+        "reviewer": reviewer,
+        "reason": reason,
+        "reviewed_at": reviewed_at,
+        "historical_cases": case_ids,
+        "historical_memories": published_keys,
+        "structural_memories": structural_ids,
+    }
 def render_historical_memory(
     repo_fingerprint: str,
     task_type: str,
     subtype: str,
     cases: Sequence[HistoricalCase],
+    *,
+    status: str = "validated",
 ) -> str:
     """Render the original Task Experience Note sections from mixed evidence."""
 
@@ -211,12 +301,15 @@ def render_historical_memory(
         for case in cases[-20:]
     )
     latest_query = cases[-1].task_text if cases else ""
+    implementation_patterns = "\n".join(
+        _historical_pattern(case) for case in cases[-12:]
+    )
 
     return f"""---
 repo: {repo_fingerprint}
 task_type: {task_type}
 subtype: {subtype}
-status: draft
+status: {status}
 last_updated: {utc_now()[:10]}
 ---
 
@@ -229,8 +322,12 @@ Use this note when the current task matches `{task_type}/{subtype}`.
 ## Practical Strategy
 
 1. Start localization from `{primary}`, then verify the current implementation rather than copying an old patch.
-2. Inspect `{related}` and use graph relations to find higher-level entry points, callers, registries, wrappers, or shared helpers.
-3. Check consistency across callers, defaults, schemas, tests, and public APIs represented in the historical patch surface.
+2. Use the validated implementation patterns below to recover the prior root cause, state/control-flow change, and verification surface.
+3. Inspect `{related}` and use graph relations to confirm callers, containers, shared helpers, and boundaries before editing.
+
+## Validated Implementation Patterns
+
+{implementation_patterns or '- No compact patch pattern could be extracted; inspect the selected case patch lazily.'}
 
 ## Localization Signals
 
@@ -240,7 +337,7 @@ The retrieved historical cases most often changed:
 
 ## Historical Patch Surface
 
-{surfaces or "- No reusable patch surface has been recorded."}
+{surfaces or '- No reusable patch surface has been recorded.'}
 
 ## Decision Checklist
 
@@ -258,7 +355,7 @@ Before editing, run a graph relation search on at least one concrete candidate f
 
 ## Historical Evidence
 
-{evidence_lines or "- No evidence recorded."}
+{evidence_lines or '- No evidence recorded.'}
 
 ## Source Query
 
@@ -295,13 +392,18 @@ def structural_memories_from_case(
         node_type = "code node"
         if graph is not None and owner in graph:
             node_type = str(graph.nodes[owner].get("type") or node_type)
+        task = _compact_text(case.title or case.task_text, 180)
+        changed_paths = sorted(owners[owner])
+        digest = _patch_change_digest(case.patch, paths=set(changed_paths))
         summary = (
-            f"`{owner}` is a {node_type} that participated in a "
-            f"`{case.task_type}/{case.subtype}` change evidenced by {case.source_type}."
+            f"`{owner}` is a {node_type} changed for `{task}`. "
+            f"Validated patch evidence in {', '.join(f'`{path}`' for path in changed_paths)}"
+            f"{': ' + digest if digest else '.'}"
         )
         how_to_extend = (
-            f"For similar work, inspect `{owner}` as an ownership point, trace its graph relations, "
-            "and keep the related nodes and patch surface consistent before editing leaf code."
+            f"For similar `{case.task_type}/{case.subtype}` work, inspect `{owner}` as the ownership point, "
+            "confirm the evidence pattern against current source, then check the related nodes before editing. "
+            "Keep the observed state/control-flow update and its callers or UI consumers consistent."
         )
         canonical = "\n".join([owner, summary, how_to_extend, *check_nodes])
         content_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
@@ -326,6 +428,63 @@ def structural_memories_from_case(
             )
         )
     return memories
+
+
+def _historical_pattern(case: HistoricalCase) -> str:
+    task = _compact_text(case.title or case.task_text, 180)
+    paths = ", ".join(f"`{path}`" for path in case.changed_files[:5]) or "unknown files"
+    digest = _patch_change_digest(case.patch)
+    detail = digest or "no compact line-level change was extractable"
+    return f"- `{case.case_id}` — {task}; changed {paths}; {detail}."
+
+
+def _patch_change_digest(
+    patch: str,
+    *,
+    paths: Optional[Set[str]] = None,
+    max_each: int = 3,
+) -> str:
+    """Return bounded, verbatim patch evidence without inventing a rationale."""
+
+    current_path = ""
+    added: List[str] = []
+    removed: List[str] = []
+    for line in patch.splitlines():
+        if line.startswith("+++ b/"):
+            current_path = line[6:]
+            continue
+        if line.startswith("diff --git ") or line.startswith("--- a/"):
+            continue
+        if paths is not None and current_path not in paths:
+            continue
+        target: Optional[List[str]] = None
+        if line.startswith("+") and not line.startswith("+++"):
+            target = added
+        elif line.startswith("-") and not line.startswith("---"):
+            target = removed
+        if target is None:
+            continue
+        snippet = _compact_text(line[1:], 140)
+        if not snippet or snippet in target:
+            continue
+        target.append(snippet)
+
+    parts: List[str] = []
+    if added:
+        parts.append("added " + "; ".join(f"`{item}`" for item in added[:max_each]))
+    if removed:
+        parts.append(
+            "replaced/removed "
+            + "; ".join(f"`{item}`" for item in removed[:max_each])
+        )
+    return "; ".join(parts)
+
+
+def _compact_text(text: str, limit: int) -> str:
+    compact = re.sub(r"\s+", " ", text).strip().replace("`", "'")
+    if len(compact) <= limit:
+        return compact
+    return compact[: max(0, limit - 1)].rstrip() + "…"
 
 
 def _changed_lines(patch: str) -> Dict[str, Set[int]]:
@@ -366,13 +525,7 @@ def _owner_for_line(graph: Any, path: str, line: int) -> str:
     if not candidates:
         return path
     candidates.sort()
-    leaf = candidates[0][1]
-    symbol = leaf[len(prefix) :]
-    if "." in symbol:
-        class_owner = prefix + symbol.split(".", 1)[0]
-        if class_owner in graph:
-            return class_owner
-    return leaf
+    return candidates[0][1]
 
 
 def _check_nodes(graph: Any, owner: str, cochanged: Sequence[str]) -> List[str]:

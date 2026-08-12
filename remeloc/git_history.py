@@ -83,7 +83,9 @@ def commit_to_case(
 
     sha = str(candidate["sha"])
     patch = commit_patch(root, sha)
-    digest = hashlib.sha256(f"commit:{sha}".encode("utf-8")).hexdigest()[:20]
+    digest = hashlib.sha256(
+        f"commit:{sha}:{task_type}:{subtype}".encode("utf-8")
+    ).hexdigest()[:20]
     return HistoricalCase(
         case_id=f"commit:{digest}",
         source_type="commit",
