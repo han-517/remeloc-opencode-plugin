@@ -162,6 +162,7 @@ def default_config(root: Path) -> Dict[str, Any]:
         "schema_version": 1,
         "repo_fingerprint": repo_fingerprint(root),
         "runtime": {"python_executable": sys.executable},
+        "agent_hosts": ["opencode"],
         "components": {
             "graph": True,
             "commit_index": True,

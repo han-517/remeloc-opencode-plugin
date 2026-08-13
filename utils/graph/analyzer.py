@@ -15,6 +15,7 @@ SKIP_DIRS = {
     ".github",
     ".remeloc",
     ".opencode",
+    ".deveco",
     ".idea",
     ".vscode",
     ".venv",

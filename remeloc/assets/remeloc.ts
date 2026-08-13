@@ -356,6 +356,8 @@ function retainedBooleanStateChannels(args: Record<string, any>): string[] {
 
 export const ReMeLocPlugin: Plugin = async ({ client, worktree }) => {
   const states = new Map<string, SessionState>()
+  const pluginModuleURL = import.meta.url.toLowerCase()
+  const agentHost = pluginModuleURL.includes(".deveco") ? "deveco" : "opencode"
 
   async function log(
     level: "debug" | "info" | "warn" | "error",
@@ -436,6 +438,7 @@ export const ReMeLocPlugin: Plugin = async ({ client, worktree }) => {
       const hasError = Boolean(lastAssistant?.info?.error ?? lastAssistant?.error)
       const capture = {
         session_id: sessionID,
+        agent_host: agentHost,
         title: session.title,
         started_at: state.startedAt,
         ended_at: new Date().toISOString(),
@@ -953,7 +956,7 @@ export const ReMeLocPlugin: Plugin = async ({ client, worktree }) => {
           tool: input.tool,
         })
         throw new Error(
-          "ReMeLoc minimal-fix check: bug fixes may not introduce replacement cross-layer events, listeners, or reactive watchers by default. Guard the existing side effect at its inspected producer with existing state. If architecture expansion is explicitly required, restart OpenCode with REMELOC_ALLOW_BUGFIX_ARCHITECTURE=1.",
+          "ReMeLoc minimal-fix check: bug fixes may not introduce replacement cross-layer events, listeners, or reactive watchers by default. Guard the existing side effect at its inspected producer with existing state. If architecture expansion is explicitly required, restart the agent host with REMELOC_ALLOW_BUGFIX_ARCHITECTURE=1.",
         )
       }
       state.sourceEditSeen = true

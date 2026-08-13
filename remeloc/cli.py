@@ -9,9 +9,16 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Sequence
 
-from remeloc.agent_tasks import discover_opencode_sessions, export_opencode_session
+from remeloc.agent_tasks import (
+    discover_agent_sessions,
+    export_agent_session,
+)
 from remeloc.compiler import review_memory_build
-from remeloc.initialize import VALID_COMPONENTS, initialize_repository
+from remeloc.initialize import (
+    SUPPORTED_PLUGIN_HOSTS,
+    VALID_COMPONENTS,
+    initialize_repository,
+)
 from remeloc.post_run import run_post_run
 from remeloc.repository import (
     ReMeLocError,
@@ -52,7 +59,24 @@ def _parser() -> argparse.ArgumentParser:
     )
     init.add_argument("--non-interactive", action="store_true")
     init.add_argument("--agent-task", action="append", type=Path, default=[])
-    init.add_argument("--opencode-session", action="append", default=[])
+    init.add_argument(
+        "--host",
+        action="append",
+        choices=(*SUPPORTED_PLUGIN_HOSTS, "both"),
+        dest="hosts",
+        help="plugin host to install: opencode, deveco, or both (default: opencode)",
+    )
+    init.add_argument(
+        "--agent-session",
+        action="append",
+        nargs=2,
+        metavar=("HOST", "SESSION_ID"),
+        default=[],
+        help="import a completed session from opencode or deveco",
+    )
+    init.add_argument(
+        "--opencode-session", action="append", default=[], help=argparse.SUPPRESS
+    )
     init.add_argument("--issue-pr-file", action="append", type=Path, default=[])
     init.add_argument("--commit-limit", type=int, default=5000)
 
@@ -150,7 +174,7 @@ def _interactive_components() -> List[str]:
         ("2", "commit-index", "index commit messages and paths only"),
         ("3", "agent-tasks", "select completed agent tasks to convert"),
         ("4", "issue-pr", "import available issue/PR case exports"),
-        ("5", "plugin", "install the project-level OpenCode plugin"),
+        ("5", "plugin", "install the project-level agent plugin"),
     ]
     print("Select init components (comma-separated; Enter = 1,2,3,5):", file=sys.stderr)
     for number, _, description in options:
@@ -160,14 +184,14 @@ def _interactive_components() -> List[str]:
     return [name for number, name, _ in options if number in chosen or name in chosen]
 
 
-def _write_session_import(layout: RepoLayout, session_id: str) -> Path:
-    payload = export_opencode_session(layout.root, session_id)
-    path = layout.imports / f"opencode-{session_id}.json"
+def _write_session_import(layout: RepoLayout, host: str, session_id: str) -> Path:
+    payload = export_agent_session(layout.root, session_id, host=host)
+    path = layout.imports / f"{host}-{session_id}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     wrapper = {
         "schema_version": 1,
         "export": payload,
-        "capture": {"session_id": session_id},
+        "capture": {"session_id": session_id, "agent_host": host},
     }
     temporary = path.with_suffix(".tmp")
     temporary.write_text(
@@ -177,11 +201,16 @@ def _write_session_import(layout: RepoLayout, session_id: str) -> Path:
     return path
 
 
-def _interactive_agent_tasks(layout: RepoLayout) -> List[Path]:
+def _interactive_agent_tasks(layout: RepoLayout, hosts: Sequence[str]) -> List[Path]:
     local = sorted(layout.inbox.glob("*.json")) + sorted(layout.imports.glob("*.json"))
-    sessions = discover_opencode_sessions(layout.root)
+    sessions: List[tuple[str, Dict[str, Any]]] = []
+    for host in hosts:
+        sessions.extend(
+            (host, session)
+            for session in discover_agent_sessions(layout.root, host=host)
+        )
     if not local and not sessions:
-        print("No local captures or OpenCode sessions were discovered.", file=sys.stderr)
+        print("No local captures or agent-host sessions were discovered.", file=sys.stderr)
         return []
     choices: List[Any] = []
     print(
@@ -191,13 +220,13 @@ def _interactive_agent_tasks(layout: RepoLayout) -> List[Path]:
     for path in local:
         choices.append(("file", path))
         print(f"  {len(choices)}. [capture] {path.name}", file=sys.stderr)
-    for session in sessions:
-        choices.append(("session", str(session.get("id"))))
+    for host, session in sessions:
+        choices.append(("session", (host, str(session.get("id")))))
         title = session.get("title") or session.get("id")
         updated = (session.get("time") or {}).get("updated", "")
         summary = session.get("summary") or {}
         print(
-            f"  {len(choices)}. [OpenCode] {title} | updated={updated} | files={summary.get('files', '?')}",
+            f"  {len(choices)}. [{host}] {title} | updated={updated} | files={summary.get('files', '?')}",
             file=sys.stderr,
         )
     raw = input("> ").strip()
@@ -207,11 +236,20 @@ def _interactive_agent_tasks(layout: RepoLayout) -> List[Path]:
     for token in raw.split(","):
         index = int(token.strip()) - 1
         kind, value = choices[index]
-        selected.append(value if kind == "file" else _write_session_import(layout, value))
+        if kind == "file":
+            selected.append(value)
+        else:
+            selected.append(_write_session_import(layout, value[0], value[1]))
     return selected
 
 
 def _run_init(args: argparse.Namespace, layout: RepoLayout) -> Dict[str, Any]:
+    requested_hosts = list(dict.fromkeys(args.hosts or ["opencode"]))
+    hosts = (
+        list(SUPPORTED_PLUGIN_HOSTS)
+        if "both" in requested_hosts
+        else requested_hosts
+    )
     if args.components:
         components = _parse_components(args.components)
     elif args.non_interactive:
@@ -221,19 +259,32 @@ def _run_init(args: argparse.Namespace, layout: RepoLayout) -> Dict[str, Any]:
 
     task_files = [path.resolve() for path in args.agent_task]
     task_files.extend(
-        _write_session_import(layout, session_id) for session_id in args.opencode_session
+        _write_session_import(layout, "opencode", session_id)
+        for session_id in args.opencode_session
+    )
+    invalid_session_hosts = {
+        host for host, _ in args.agent_session if host not in SUPPORTED_PLUGIN_HOSTS
+    }
+    if invalid_session_hosts:
+        raise ReMeLocError(
+            "unsupported agent session hosts: "
+            + ", ".join(sorted(invalid_session_hosts))
+        )
+    task_files.extend(
+        _write_session_import(layout, host, session_id)
+        for host, session_id in args.agent_session
     )
     if "agent-tasks" in components and not args.non_interactive and not task_files:
         layout.create()
-        task_files.extend(_interactive_agent_tasks(layout))
+        task_files.extend(_interactive_agent_tasks(layout, hosts))
     return initialize_repository(
         layout,
         components=components,
         agent_task_files=task_files,
         issue_pr_files=args.issue_pr_file,
         commit_limit=args.commit_limit,
+        plugin_hosts=hosts,
     )
-
 
 def _status(layout: RepoLayout) -> Dict[str, Any]:
     config = read_config(layout)

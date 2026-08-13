@@ -120,6 +120,7 @@ class AgentTask:
     started_at: str
     ended_at: str
     title: str
+    agent_host: str = "unknown"
     messages: List[Dict[str, Any]] = field(default_factory=list)
     tool_events: List[Dict[str, Any]] = field(default_factory=list)
     diff_snapshots: List[Dict[str, Any]] = field(default_factory=list)
