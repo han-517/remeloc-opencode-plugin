@@ -38,7 +38,7 @@ def _write_log(
 
 
 def run_post_run(layout: RepoLayout, session_file: Path) -> Dict[str, Any]:
-    """Learn without creating an OpenCode message or child conversation."""
+    """Learn without creating a host message or child conversation."""
 
     config = read_config(layout)
     store = MemoryStore(layout.database)
@@ -73,6 +73,7 @@ def run_post_run(layout: RepoLayout, session_file: Path) -> Dict[str, Any]:
     log: Dict[str, Any] = {
         "run_id": run_id,
         "session_id": task.session_id,
+        "agent_host": task.agent_host,
         "status": "running",
         "started_at": started_at,
         "finished_at": "",

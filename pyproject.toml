@@ -1,11 +1,11 @@
 [project]
 name = "remeloc"
 version = "0.1.0"
-description = "Repository Memory and code-localization plugin for OpenCode"
+description = "Repository Memory and code-localization plugin for OpenCode and DevEco Code"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
-keywords = ["code-analysis", "localization", "repository-memory", "opencode"]
+keywords = ["code-analysis", "localization", "repository-memory", "opencode", "deveco"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",

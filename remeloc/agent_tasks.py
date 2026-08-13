@@ -16,6 +16,7 @@ from remeloc.models import AgentTask, TaskEpisode
 from remeloc.repository import ReMeLocError, git
 
 _SHA = re.compile(r"(?<![0-9a-f])([0-9a-f]{7,40})(?![0-9a-f])", re.I)
+SUPPORTED_AGENT_HOSTS = ("opencode", "deveco")
 
 
 def _iso(value: Any) -> str:
@@ -176,6 +177,7 @@ def normalize_opencode_export(
         title=captured_task_text.splitlines()[0][:200]
         if captured_task_text
         else str(session.get("title") or capture.get("title") or session_id),
+        agent_host=str(capture.get("agent_host") or "opencode"),
         messages=normalized_messages,
         tool_events=tool_events,
         diff_snapshots=diff_snapshots,
@@ -222,8 +224,21 @@ def infer_commit_shas(
     return sorted({line.strip() for line in result.stdout.splitlines() if line.strip()})
 
 
-def discover_opencode_sessions(root: Path, limit: int = 100) -> List[Dict[str, Any]]:
-    executable = shutil.which("opencode")
+def _agent_host_executable(host: str) -> str | None:
+    if host not in SUPPORTED_AGENT_HOSTS:
+        raise ReMeLocError(
+            f"unsupported agent host {host!r}; expected one of "
+            + ", ".join(SUPPORTED_AGENT_HOSTS)
+        )
+    return shutil.which(host)
+
+
+def discover_agent_sessions(
+    root: Path, *, host: str, limit: int = 100
+) -> List[Dict[str, Any]]:
+    """Discover sessions exposed by an OpenCode-compatible host CLI."""
+
+    executable = _agent_host_executable(host)
     if not executable:
         return []
     result = subprocess.run(
@@ -236,18 +251,22 @@ def discover_opencode_sessions(root: Path, limit: int = 100) -> List[Dict[str, A
         errors="replace",
     )
     if result.returncode != 0:
-        raise ReMeLocError(result.stderr.strip() or "opencode session list failed")
+        raise ReMeLocError(result.stderr.strip() or f"{host} session list failed")
     try:
         sessions = json.loads(result.stdout)
     except json.JSONDecodeError as error:
-        raise ReMeLocError(f"invalid opencode session list JSON: {error}") from error
+        raise ReMeLocError(f"invalid {host} session list JSON: {error}") from error
     return list(sessions) if isinstance(sessions, list) else []
 
 
-def export_opencode_session(root: Path, session_id: str) -> Dict[str, Any]:
-    executable = shutil.which("opencode")
+def export_agent_session(
+    root: Path, session_id: str, *, host: str
+) -> Dict[str, Any]:
+    """Export a session from an OpenCode-compatible host CLI."""
+
+    executable = _agent_host_executable(host)
     if not executable:
-        raise ReMeLocError("opencode executable was not found")
+        raise ReMeLocError(f"{host} executable was not found")
     result = subprocess.run(
         [executable, "export", session_id],
         cwd=str(root),
@@ -258,18 +277,26 @@ def export_opencode_session(root: Path, session_id: str) -> Dict[str, Any]:
         errors="replace",
     )
     if result.returncode != 0:
-        raise ReMeLocError(
-            result.stderr.strip() or f"opencode export {session_id} failed"
-        )
+        raise ReMeLocError(result.stderr.strip() or f"{host} export {session_id} failed")
     try:
         payload = json.loads(result.stdout)
     except json.JSONDecodeError as error:
-        raise ReMeLocError(
-            f"invalid opencode export for {session_id}: {error}"
-        ) from error
+        raise ReMeLocError(f"invalid {host} export for {session_id}: {error}") from error
     if not isinstance(payload, dict):
-        raise ReMeLocError(f"opencode export {session_id} was not a JSON object")
+        raise ReMeLocError(f"{host} export {session_id} was not a JSON object")
     return payload
+
+
+def discover_opencode_sessions(root: Path, limit: int = 100) -> List[Dict[str, Any]]:
+    """Backward-compatible OpenCode-specific discovery wrapper."""
+
+    return discover_agent_sessions(root, host="opencode", limit=limit)
+
+
+def export_opencode_session(root: Path, session_id: str) -> Dict[str, Any]:
+    """Backward-compatible OpenCode-specific export wrapper."""
+
+    return export_agent_session(root, session_id, host="opencode")
 
 
 def load_agent_task_file(path: Path, *, repo_fingerprint: str, root: Path) -> AgentTask:

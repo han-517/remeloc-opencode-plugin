@@ -25,6 +25,11 @@ from remeloc.repository import (
 from remeloc.store import MemoryStore
 
 VALID_COMPONENTS = {"graph", "commit-index", "agent-tasks", "issue-pr", "plugin"}
+SUPPORTED_PLUGIN_HOSTS = ("opencode", "deveco")
+PLUGIN_DIRECTORIES = {
+    "opencode": ".opencode",
+    "deveco": ".deveco",
+}
 
 
 def initialize_repository(
@@ -34,13 +39,23 @@ def initialize_repository(
     agent_task_files: Sequence[Path] = (),
     issue_pr_files: Sequence[Path] = (),
     commit_limit: int = 5000,
+    plugin_hosts: Sequence[str] = ("opencode",),
 ) -> Dict[str, Any]:
     unknown = set(components) - VALID_COMPONENTS
     if unknown:
         raise ValueError(f"unknown init components: {', '.join(sorted(unknown))}")
+    normalized_hosts = list(dict.fromkeys(plugin_hosts))
+    unsupported_hosts = set(normalized_hosts) - set(SUPPORTED_PLUGIN_HOSTS)
+    if unsupported_hosts:
+        raise ValueError(
+            "unsupported plugin hosts: " + ", ".join(sorted(unsupported_hosts))
+        )
+    if "plugin" in components and not normalized_hosts:
+        raise ValueError("at least one plugin host is required")
 
     layout.create()
     config = default_config(layout.root)
+    config["agent_hosts"] = normalized_hosts
     for name in config["components"]:
         cli_name = name.replace("_", "-")
         config["components"][name] = cli_name in components
@@ -103,7 +118,7 @@ def initialize_repository(
             "memories_created": 0,
         }
     if "plugin" in components:
-        result["plugin"] = install_opencode_plugin(layout)
+        result["plugin"] = install_agent_plugins(layout, normalized_hosts)
     if "agent-tasks" in components:
         imports = []
         for path in agent_task_files:
@@ -125,18 +140,40 @@ def initialize_repository(
     return result
 
 
-def install_opencode_plugin(layout: RepoLayout) -> Dict[str, str]:
+def install_agent_plugins(
+    layout: RepoLayout, hosts: Sequence[str]
+) -> Dict[str, Any]:
+    """Install the host-neutral TypeScript plugin for selected agent hosts."""
+
     source_candidates = [
         Path(__file__).resolve().parent / "assets" / "remeloc.ts",
         Path(__file__).resolve().parent.parent / "opencode-plugin" / "remeloc.ts",
     ]
     source = next((path for path in source_candidates if path.exists()), None)
     if source is None:
-        raise FileNotFoundError("OpenCode plugin template was not packaged")
-    destination = layout.root / ".opencode" / "plugins" / "remeloc.ts"
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(source, destination)
-    return {"source": str(source), "installed": str(destination)}
+        raise FileNotFoundError("agent plugin template was not packaged")
+    installed: Dict[str, str] = {}
+    for host in dict.fromkeys(hosts):
+        if host not in PLUGIN_DIRECTORIES:
+            raise ValueError(f"unsupported plugin host: {host}")
+        destination = (
+            layout.root / PLUGIN_DIRECTORIES[host] / "plugins" / "remeloc.ts"
+        )
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, destination)
+        installed[host] = str(destination)
+    first_destination = next(iter(installed.values()), "")
+    return {
+        "source": str(source),
+        "installed": first_destination,
+        "installed_by_host": installed,
+    }
+
+
+def install_opencode_plugin(layout: RepoLayout) -> Dict[str, Any]:
+    """Backward-compatible single-host installer."""
+
+    return install_agent_plugins(layout, ("opencode",))
 
 
 def import_issue_pr_files(

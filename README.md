@@ -1,8 +1,9 @@
-# ReMeLoc OpenCode Plugin
+# ReMeLoc OpenCode / DevEco Code Plugin
 
 ReMeLoc is a repository-local Memory and code-localization plugin for
-[OpenCode](https://opencode.ai/). It preserves the paper design's two Memory
-layers:
+[OpenCode](https://opencode.ai/) and
+[DevEco Code](https://gitcode.com/openharmony-sig/deveco-code). It preserves the
+paper design's two Memory layers:
 
 - **Historical Memory**: reusable experience learned from completed repository
   tasks.
@@ -19,10 +20,17 @@ uses that commit.
 
 - Python 3.10 or newer
 - Git
-- OpenCode
+- OpenCode and/or DevEco Code
 - `uv` is recommended for installation
 
-## Install
+DevEco Code requires Node.js 22 or newer and can be installed with:
+
+```bash
+npm install -g @deveco/deveco-code
+deveco --version
+```
+
+## Install ReMeLoc
 
 Install the current GitHub version as a standalone command:
 
@@ -44,28 +52,46 @@ uv tool install .
 
 ## Initialize a repository
 
-Run initialization from the Git repository in which OpenCode will work:
+Run initialization from the Git repository in which the agent will work:
 
 ```bash
 cd /path/to/repository
-remeloc init
+
+# OpenCode (backward-compatible default)
+remeloc init --host opencode
+
+# DevEco Code
+remeloc init --host deveco
+
+# Install for both hosts
+remeloc init --host both
 ```
 
 Interactive initialization can select:
 
 - code graph construction;
 - commit-message/path indexing;
-- completed OpenCode Agent Tasks to convert into Memory;
+- completed OpenCode or DevEco Code Agent Tasks to convert into Memory;
 - available issue/PR exports;
-- project-level OpenCode plugin installation.
+- project-level agent plugin installation.
 
-A reproducible non-interactive setup is:
+A reproducible non-interactive DevEco Code setup is:
 
 ```bash
 remeloc init \
+  --host deveco \
   --components graph,commit-index,agent-tasks,plugin \
   --non-interactive
 ```
+
+To import an already completed DevEco Code task by session ID:
+
+```bash
+remeloc init --host deveco --agent-session deveco ses_example
+```
+
+`--agent-session` accepts `opencode` or `deveco`; the legacy
+`--opencode-session` option remains accepted.
 
 To initialize selected exported tasks or issue/PR records explicitly:
 
@@ -81,17 +107,21 @@ Initialization writes only repository-local state:
 
 ```text
 .remeloc/                    graph, index, Memory database, and audit logs
-.opencode/plugins/remeloc.ts OpenCode project plugin
+.opencode/plugins/remeloc.ts OpenCode project plugin (when selected)
+.deveco/plugins/remeloc.ts   DevEco Code project plugin (when selected)
 ```
 
-Both directories should remain untracked in the target repository.
+These generated host/state directories should remain untracked in the target
+repository.
 
-## Use in OpenCode
+## Use in OpenCode or DevEco Code
 
-Start OpenCode in the initialized repository:
+Start the selected host in the initialized repository:
 
 ```bash
 opencode
+# or
+deveco
 ```
 
 The plugin exposes the six paper-aligned localization capabilities plus two
@@ -155,9 +185,9 @@ grammar. `.ets` uses the ArkTS grammar and falls back to TypeScript only for
 clean non-ArkUI syntax, so ArkUI structure is not replaced by a misleading
 TypeScript tree.
 
-After OpenCode write/edit/patch operations, the plugin queues an incremental
-update. Only changed files are reparsed; relations are relinked from persisted
-per-file analysis. Session idle performs a final hash reconciliation for
+After OpenCode or DevEco Code write/edit/patch operations, the plugin queues an
+incremental update. Only changed files are reparsed; relations are relinked from
+persisted per-file analysis. Session idle performs a final hash reconciliation for
 renames, deletions, or edits that were not reported by a tool hook.
 
 Manual reconciliation is also available:
