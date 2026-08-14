@@ -28,5 +28,8 @@ build/
 /opencode-plugin/
 /scripts/
 /tests/
+!/tests/
+!/tests/remeloc/
+!/tests/remeloc/test_post_run_memory.py
 *.tmp-new
 remeloc/assets/*.js

@@ -147,7 +147,9 @@ def repositories_share_history(left: Path, right: Path) -> bool:
         result = git(candidate, ["rev-list", "--max-parents=0", "HEAD"], check=False)
         if result.returncode != 0:
             return False
-        roots.append({line.strip() for line in result.stdout.splitlines() if line.strip()})
+        roots.append(
+            {line.strip() for line in result.stdout.splitlines() if line.strip()}
+        )
     return bool(roots[0] and roots[1] and roots[0].intersection(roots[1]))
 
 
@@ -186,6 +188,8 @@ def default_config(root: Path) -> Dict[str, Any]:
             "trigger": "session.idle",
             "quiet": True,
             "require_new_commit": True,
+            "auto_validate": True,
+            "max_structural_from_commits": 2,
         },
     }
 

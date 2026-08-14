@@ -104,6 +104,7 @@ class TaskEpisode:
     commit_shas: List[str] = field(default_factory=list)
     task_type: str = "feature_request"
     subtype: str = "general"
+    classification: Dict[str, str] = field(default_factory=dict)
     validation: Dict[str, Any] = field(default_factory=dict)
     decomposition_confidence: float = 0.0
 
@@ -121,10 +122,12 @@ class AgentTask:
     ended_at: str
     title: str
     agent_host: str = "unknown"
+    task_summary: str = ""
     messages: List[Dict[str, Any]] = field(default_factory=list)
     tool_events: List[Dict[str, Any]] = field(default_factory=list)
     diff_snapshots: List[Dict[str, Any]] = field(default_factory=list)
     commit_shas: List[str] = field(default_factory=list)
+    classification: Dict[str, str] = field(default_factory=dict)
     validation: Dict[str, Any] = field(default_factory=dict)
     status: str = "unknown"
     episodes: List[TaskEpisode] = field(default_factory=list)
@@ -150,6 +153,7 @@ class MemoryBuildResult:
 
     source_id: str
     historical_case_ids: List[str] = field(default_factory=list)
+    historical_memory_candidate_keys: List[str] = field(default_factory=list)
     historical_memory_keys: List[str] = field(default_factory=list)
     structural_memory_ids: List[str] = field(default_factory=list)
     skipped: List[Dict[str, str]] = field(default_factory=list)

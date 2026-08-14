@@ -34,10 +34,31 @@ def classify_task(text: str) -> Tuple[str, str]:
         (
             "bug_fix",
             (
-                "fix", "bug", "regression", "incorrect", "crash", "error",
-                "causes a ", "causes the ", "fails to ", "does not ",
-                "doesn't ", "loses ", "unnecessary ", "unexpected ",
-                "visible flash", "workaround",
+                "fix",
+                "bug",
+                "regression",
+                "incorrect",
+                "crash",
+                "error",
+                "causes a ",
+                "causes the ",
+                "fails to ",
+                "does not ",
+                "doesn't ",
+                "loses ",
+                "unnecessary ",
+                "unexpected ",
+                "visible flash",
+                "workaround",
+                "修复",
+                "解决",
+                "纠正",
+                "错误",
+                "故障",
+                "崩溃",
+                "异常",
+                "不正确",
+                "失败",
             ),
         ),
         ("performance", ("performance", "faster", "latency", "memory usage")),
@@ -70,7 +91,15 @@ def classify_task(text: str) -> Tuple[str, str]:
 
 
 def episode_to_case(episode: TaskEpisode) -> HistoricalCase:
-    task_type, subtype = classify_task(episode.task_text)
+    task_type = str(episode.classification.get("task_type") or "").strip()
+    subtype = str(episode.classification.get("subtype") or "").strip()
+    if not task_type or not subtype:
+        task_type, subtype = classify_task(episode.task_text)
+        episode.classification = {
+            "task_type": task_type,
+            "subtype": subtype,
+            "source": "fallback_rules",
+        }
     episode.task_type = task_type
     episode.subtype = subtype
     quality = (
@@ -138,12 +167,77 @@ def compile_case(
     graph: Optional[Any] = None,
     max_structural: int = 5,
     publication_status: str = "validated",
+    relevance_paths: Sequence[str] = (),
+    relevance_text: str = "",
 ) -> MemoryBuildResult:
     """Compile evidence without exposing an unvalidated post-run candidate."""
 
     if publication_status not in {"draft", "validated"}:
         raise ValueError(f"unsupported publication status: {publication_status}")
     result = MemoryBuildResult(source_id=case.case_id)
+    affected_before: Set[Tuple[str, str, str]] = set()
+    if case.source_type == "agent_task" and case.source_session_id:
+        equivalent = [
+            stored
+            for stored in store.list_agent_task_cases(case.source_session_id)
+            if _same_agent_task_evidence(stored, case)
+        ]
+        if equivalent:
+            canonical = next(
+                (stored for stored in equivalent if stored.case_id == case.case_id),
+                equivalent[0],
+            )
+            affected_before.update(
+                (stored.repo_fingerprint, stored.task_type, stored.subtype)
+                for stored in equivalent
+            )
+            duplicates = [
+                stored.case_id
+                for stored in equivalent
+                if stored.case_id != canonical.case_id
+            ]
+            cleanup = store.delete_case_artifacts(duplicates)
+            case.case_id = canonical.case_id
+            case.source_episode_id = canonical.source_episode_id
+            result.source_id = canonical.case_id
+            if cleanup["historical_cases"]:
+                result.reads.append(
+                    {
+                        "kind": "agent_task_deduplication",
+                        "canonical_case_id": canonical.case_id,
+                        "removed": cleanup,
+                    }
+                )
+    existing = store.get_historical_case(case.case_id)
+    if (
+        existing is not None
+        and existing.status == "validated"
+        and publication_status == "draft"
+    ):
+        # Refresh descriptive fields from the current normalizer while preserving
+        # the externally validated state and stable evidence identity.
+        case.status = "validated"
+        store.upsert_historical_case(case)
+        affected_before.add((case.repo_fingerprint, case.task_type, case.subtype))
+        published_keys: List[str] = []
+        for repo_fingerprint, task_type, subtype in sorted(affected_before):
+            memory = _publish_historical_projection(
+                store, repo_fingerprint, task_type, subtype
+            )
+            if memory is not None:
+                published_keys.append(memory.memory_key)
+        memory_key = f"{case.repo_fingerprint}:{case.task_type}:{case.subtype}"
+        result.historical_case_ids.append(case.case_id)
+        result.historical_memory_candidate_keys.append(memory_key)
+        result.historical_memory_keys.extend(published_keys)
+        result.reads.append(
+            {
+                "kind": "historical_case",
+                "id": case.case_id,
+                "status": "validated_refreshed",
+            }
+        )
+        return result
     case.status = publication_status
     store.upsert_historical_case(case)
     result.historical_case_ids.append(case.case_id)
@@ -157,13 +251,21 @@ def compile_case(
     )
 
     memory_key = f"{case.repo_fingerprint}:{case.task_type}:{case.subtype}"
-    result.historical_memory_keys.append(memory_key)
+    result.historical_memory_candidate_keys.append(memory_key)
     if publication_status == "validated":
-        _publish_historical_projection(
+        memory = _publish_historical_projection(
             store, case.repo_fingerprint, case.task_type, case.subtype
         )
+        if memory is not None:
+            result.historical_memory_keys.append(memory.memory_key)
 
-    structural = structural_memories_from_case(case, graph=graph, limit=max_structural)
+    structural = structural_memories_from_case(
+        case,
+        graph=graph,
+        limit=max_structural,
+        relevance_paths=relevance_paths,
+        relevance_text=relevance_text,
+    )
     for item in structural:
         item.status = publication_status
         if store.upsert_structural_memory(item):
@@ -177,6 +279,33 @@ def compile_case(
                 }
             )
     return result
+
+
+def _same_agent_task_evidence(left: HistoricalCase, right: HistoricalCase) -> bool:
+    """Match rebuilds by durable code evidence, never by generated prose."""
+
+    if (
+        left.source_type != "agent_task"
+        or right.source_type != "agent_task"
+        or left.repo_fingerprint != right.repo_fingerprint
+        or left.source_session_id != right.source_session_id
+        or sorted(left.changed_files) != sorted(right.changed_files)
+    ):
+        return False
+    left_commits = sorted(set(left.commit_shas))
+    right_commits = sorted(set(right.commit_shas))
+    if left_commits or right_commits:
+        return bool(left_commits) and left_commits == right_commits
+    if not left.patch.strip() or not right.patch.strip():
+        return False
+
+    def normalize(value: str) -> str:
+        return value.replace("\r\n", "\n").strip()
+
+    return (
+        hashlib.sha256(normalize(left.patch).encode("utf-8")).digest()
+        == hashlib.sha256(normalize(right.patch).encode("utf-8")).digest()
+    )
 
 
 def review_memory_build(
@@ -254,6 +383,8 @@ def review_memory_build(
         "historical_memories": published_keys,
         "structural_memories": structural_ids,
     }
+
+
 def render_historical_memory(
     repo_fingerprint: str,
     task_type: str,
@@ -327,7 +458,7 @@ Use this note when the current task matches `{task_type}/{subtype}`.
 
 ## Validated Implementation Patterns
 
-{implementation_patterns or '- No compact patch pattern could be extracted; inspect the selected case patch lazily.'}
+{implementation_patterns or "- No compact patch pattern could be extracted; inspect the selected case patch lazily."}
 
 ## Localization Signals
 
@@ -337,7 +468,7 @@ The retrieved historical cases most often changed:
 
 ## Historical Patch Surface
 
-{surfaces or '- No reusable patch surface has been recorded.'}
+{surfaces or "- No reusable patch surface has been recorded."}
 
 ## Decision Checklist
 
@@ -355,7 +486,7 @@ Before editing, run a graph relation search on at least one concrete candidate f
 
 ## Historical Evidence
 
-{evidence_lines or '- No evidence recorded.'}
+{evidence_lines or "- No evidence recorded."}
 
 ## Source Query
 
@@ -363,11 +494,18 @@ Before editing, run a graph relation search on at least one concrete candidate f
 """
 
 
+def _relevance_tokens(text: str) -> Set[str]:
+    expanded = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
+    return set(re.findall(r"[a-z0-9]+", expanded.lower()))
+
+
 def structural_memories_from_case(
     case: HistoricalCase,
     *,
     graph: Optional[Any],
     limit: int,
+    relevance_paths: Sequence[str] = (),
+    relevance_text: str = "",
 ) -> List[StructuralMemory]:
     changed_lines = _changed_lines(case.patch)
     owners: Dict[str, Set[str]] = {}
@@ -384,7 +522,36 @@ def structural_memories_from_case(
             owners.setdefault(owner, set()).add(path)
 
     memories: List[StructuralMemory] = []
-    all_owners = list(owners)[:limit]
+    normalized_relevance_paths = tuple(
+        path.replace("\\", "/") for path in relevance_paths
+    )
+    normalized_relevance_lower = tuple(
+        path.lower() for path in normalized_relevance_paths
+    )
+    relevance_tokens = _relevance_tokens(relevance_text)
+
+    def relevance_score(
+        item: Tuple[int, Tuple[str, Set[str]]],
+    ) -> Tuple[int, int, int, int]:
+        index, (owner, changed_paths) = item
+        owner_path = owner.split(":", 1)[0].replace("\\", "/")
+        owner_tokens = _relevance_tokens(owner_path)
+        exact = int(
+            owner_path.lower() in normalized_relevance_lower
+            or any(path.lower() in normalized_relevance_lower for path in changed_paths)
+        )
+        path_overlap = max(
+            (
+                len(owner_tokens.intersection(_relevance_tokens(path)))
+                for path in normalized_relevance_paths
+            ),
+            default=0,
+        )
+        text_overlap = len(owner_tokens.intersection(relevance_tokens))
+        return (-exact, -path_overlap, -text_overlap, index)
+
+    ranked_owners = sorted(enumerate(owners.items()), key=relevance_score)
+    all_owners = [owner for _, (owner, _) in ranked_owners[:limit]]
     for owner in all_owners:
         check_nodes = (
             _check_nodes(graph, owner, all_owners) if graph is not None else []
@@ -474,8 +641,7 @@ def _patch_change_digest(
         parts.append("added " + "; ".join(f"`{item}`" for item in added[:max_each]))
     if removed:
         parts.append(
-            "replaced/removed "
-            + "; ".join(f"`{item}`" for item in removed[:max_each])
+            "replaced/removed " + "; ".join(f"`{item}`" for item in removed[:max_each])
         )
     return "; ".join(parts)
 

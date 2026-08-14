@@ -24,16 +24,48 @@ GRAPH_RELATIONS = (
 )
 
 _RELEVANCE_STOPWORDS = {
-    "a", "an", "and", "are", "as", "at", "be", "before", "by", "change",
-    "code", "commit", "completed", "current", "do", "fix", "for", "from",
-    "in", "is", "it", "of", "on", "or", "repository", "run", "task", "the",
-    "this", "to", "use", "when", "while", "with", "work",
+    "a",
+    "an",
+    "and",
+    "are",
+    "as",
+    "at",
+    "be",
+    "before",
+    "by",
+    "change",
+    "code",
+    "commit",
+    "completed",
+    "current",
+    "do",
+    "fix",
+    "for",
+    "from",
+    "in",
+    "is",
+    "it",
+    "of",
+    "on",
+    "or",
+    "repository",
+    "run",
+    "task",
+    "the",
+    "this",
+    "to",
+    "use",
+    "when",
+    "while",
+    "with",
+    "work",
 }
 
 
 def _relevance_tokens(text: str) -> set[str]:
     return {
-        token for token in _tokens(text)
+        token
+        for token in _tokens(text)
         if len(token) > 2 and token not in _RELEVANCE_STOPWORDS
     }
 
@@ -43,7 +75,13 @@ def _case_is_relevant(query: str, case: Any) -> bool:
     if len(query_tokens) < 2:
         return True
     case_text = " ".join(
-        [case.task_text, case.title, case.description, *case.changed_files, *case.changed_symbols]
+        [
+            case.task_text,
+            case.title,
+            case.description,
+            *case.changed_files,
+            *case.changed_symbols,
+        ]
     )
     overlap = query_tokens.intersection(_relevance_tokens(case_text))
     return len(overlap) >= 2
@@ -330,9 +368,7 @@ def graph_relation_search(
             if item.memory_id in seen_memories:
                 continue
             seen_memories.add(item.memory_id)
-            structural.append(
-                {**item.to_dict(), "matched_relation_node": related_node}
-            )
+            structural.append({**item.to_dict(), "matched_relation_node": related_node})
             if len(structural) >= 5:
                 break
         if len(structural) >= 5:
@@ -394,7 +430,9 @@ def graph_search(
     return {**candidates, "matches": matches}
 
 
-def classify_current_task(problem_statement: str, hints_text: str = "") -> Dict[str, Any]:
+def classify_current_task(
+    problem_statement: str, hints_text: str = ""
+) -> Dict[str, Any]:
     task_type, subtype = classify_task("\n".join([problem_statement, hints_text]))
     return {
         "task_type": task_type,
@@ -472,9 +510,7 @@ def historical_case_search(
             query,
             limit=max(1, min(limit, 5)),
         )
-    selected_cases = [
-        case for case in selected_cases if _case_is_relevant(query, case)
-    ]
+    selected_cases = [case for case in selected_cases if _case_is_relevant(query, case)]
     if task_type:
         selected_cases = [
             case for case in selected_cases if case.task_type == task_type
@@ -577,6 +613,16 @@ def commit_expand(layout: RepoLayout, sha: str, session_id: str) -> Dict[str, An
     candidate = store.get_commit_candidate(sha)
     if candidate is None:
         return {"ok": False, "error": f"commit candidate not found: {sha}"}
+    expanded = store.commit_usage(
+        session_id, ("expanded", "source_confirmed", "applied")
+    )
+    selected_sha = next((item["sha"] for item in expanded), "")
+    if selected_sha and selected_sha != candidate["sha"]:
+        return {
+            "ok": False,
+            "error": "commit_expansion_limit_reached",
+            "selected_sha": selected_sha,
+        }
     patch = commit_patch(layout.root, candidate["sha"])
     usage_id = hashlib.sha256(
         f"{session_id}:commit:{candidate['sha']}:expanded".encode("utf-8")
@@ -595,5 +641,41 @@ def commit_expand(layout: RepoLayout, sha: str, session_id: str) -> Dict[str, An
         "candidate": candidate,
         "patch": patch,
         "memory_created": False,
-        "note": "This commit is eligible for conversion only in the silent post-run stage.",
+        "note": "Call commit-confirm only if this patch materially informed the final solution.",
     }
+
+
+def commit_confirm(layout: RepoLayout, sha: str, session_id: str) -> Dict[str, Any]:
+    """Mark the single expanded commit as evidence actually used by the task."""
+
+    store = MemoryStore(layout.database)
+    candidate = store.get_commit_candidate(sha)
+    if candidate is None:
+        return {"ok": False, "error": f"commit candidate not found: {sha}"}
+    usage = store.commit_usage(session_id, ("expanded", "source_confirmed", "applied"))
+    selected_shas = list(dict.fromkeys(item["sha"] for item in usage))
+    if not selected_shas:
+        return {
+            "ok": False,
+            "error": "commit_not_expanded",
+            "sha": candidate["sha"],
+        }
+    if selected_shas[0] != candidate["sha"]:
+        return {
+            "ok": False,
+            "error": "commit_expansion_limit_reached",
+            "selected_sha": selected_shas[0],
+        }
+    usage_id = hashlib.sha256(
+        f"{session_id}:commit:{candidate['sha']}:source_confirmed".encode("utf-8")
+    ).hexdigest()
+    store.record_evidence_usage(
+        usage_id=usage_id,
+        session_id=session_id,
+        source_type="commit",
+        source_id=candidate["sha"],
+        state="source_confirmed",
+        occurred_at=utc_now(),
+        details={"confirmation": "materially_informed_final_solution"},
+    )
+    return {"ok": True, "sha": candidate["sha"], "state": "source_confirmed"}
