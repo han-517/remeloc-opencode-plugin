@@ -116,9 +116,23 @@ function sessionIDFrom(event: Record<string, any>): string | undefined {
   )
 }
 
-function isGraphPath(value: unknown): value is string {
+function repositoryRelativePath(value: string, worktree: string): string | undefined {
+  const relative = path.relative(worktree, path.resolve(worktree, value))
+  if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`)) {
+    return undefined
+  }
+  return relative.replaceAll("\\", "/")
+}
+
+function isGraphPath(value: unknown, worktree: string): value is string {
   if (typeof value !== "string" || !value.trim()) return false
-  const normalized = value.replaceAll("\\", "/").toLowerCase()
+  const relative = repositoryRelativePath(value, worktree)
+  if (!relative) return false
+  const parts = relative.split("/").filter(Boolean)
+  if (parts.some((part) => part.startsWith(".") && part !== "." && part !== "..")) {
+    return false
+  }
+  const normalized = relative.toLowerCase()
   const filename = normalized.split("/").at(-1) ?? normalized
   return (
     GRAPH_SOURCE_SUFFIXES.some((suffix) => normalized.endsWith(suffix)) ||
@@ -126,14 +140,14 @@ function isGraphPath(value: unknown): value is string {
   )
 }
 
-function diffPaths(value: unknown): string[] {
+function diffPaths(value: unknown, worktree: string): string[] {
   if (!Array.isArray(value)) return []
   const result: string[] = []
   for (const item of value) {
     if (!item || typeof item !== "object") continue
     const record = item as Record<string, unknown>
     for (const key of ["file", "path", "filePath", "filename", "oldPath", "newPath"]) {
-      if (isGraphPath(record[key])) result.push(record[key])
+      if (isGraphPath(record[key], worktree)) result.push(record[key])
     }
   }
   return [...new Set(result)]
@@ -387,7 +401,7 @@ export const ReMeLocPlugin: Plugin = async ({ client, worktree }) => {
     return state
   }
   async function updateGraph(paths: string[], sessionID?: string) {
-    const unique = [...new Set(paths.filter(isGraphPath))]
+    const unique = [...new Set(paths.filter((value) => isGraphPath(value, worktree)))]
     const args = ["graph-update"]
     for (const changedPath of unique) args.push("--path", changedPath)
 
@@ -987,11 +1001,11 @@ export const ReMeLocPlugin: Plugin = async ({ client, worktree }) => {
       })
       const toolName = String(event.tool ?? "").toLowerCase()
       const readsSource = ["read", "grep"].some((part) => toolName.includes(part))
-      if (!failed && readsSource && isGraphPath(changedPath)) {
+      if (!failed && readsSource && isGraphPath(changedPath, worktree)) {
         state.sourceCandidateSeen = true
       }
       const mutatesFiles = ["write", "edit", "patch"].some((part) => toolName.includes(part))
-      if (!failed && mutatesFiles && isGraphPath(changedPath)) {
+      if (!failed && mutatesFiles && isGraphPath(changedPath, worktree)) {
         await updateGraph([changedPath], sessionID)
       }
     },
@@ -1023,7 +1037,7 @@ export const ReMeLocPlugin: Plugin = async ({ client, worktree }) => {
         }
         const diffs = value.properties?.diff ?? []
         state.diffSnapshots.push({ created_at: new Date().toISOString(), diffs })
-        const paths = diffPaths(diffs)
+        const paths = diffPaths(diffs, worktree)
         if (paths.length) await updateGraph(paths, sessionID)
         return
       }
