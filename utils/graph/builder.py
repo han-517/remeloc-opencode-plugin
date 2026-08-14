@@ -12,7 +12,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 import json5
 import networkx as nx
 
-from utils.graph.analyzer import is_skip_dir
+from utils.graph.analyzer import is_skip_path
 from utils.graph.language_adapters import FileAnalysis, analyze_source, detect_language
 from utils.graph.models import EdgeType, NodeType
 
@@ -56,13 +56,14 @@ def _repository_files(root: Path) -> Dict[str, Path]:
         directories[:] = [
             directory
             for directory in directories
-            if not is_skip_dir(_normalize(current_path / directory, root))
+            if not is_skip_path(_normalize(current_path / directory, root))
         ]
         for filename in files:
             path = current_path / filename
-            if path.is_symlink() or not _is_relevant(path):
+            relative = _normalize(path, root)
+            if path.is_symlink() or is_skip_path(relative) or not _is_relevant(path):
                 continue
-            result[_normalize(path, root)] = path
+            result[relative] = path
     return result
 
 
@@ -244,7 +245,7 @@ def _harmony_aliases(root: Path) -> Dict[str, Path]:
             relative = _normalize(path, root)
         except ValueError:
             continue
-        if is_skip_dir(relative):
+        if is_skip_path(relative):
             continue
         payload = _load_json5(path)
         package_name = payload.get("name")
@@ -580,6 +581,13 @@ def _changed_selection(
         try:
             relative = _normalize(candidate, root)
         except ValueError:
+            continue
+        if is_skip_path(relative):
+            if candidate.is_dir():
+                prefix = f"{relative.rstrip('/')}/"
+                selected.update(name for name in old_hashes if name.startswith(prefix))
+            elif relative in old_hashes:
+                selected.add(relative)
             continue
         if candidate.is_dir():
             prefix = f"{relative.rstrip('/')}/"

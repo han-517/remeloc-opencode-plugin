@@ -190,6 +190,11 @@ incremental update. Only changed files are reparsed; relations are relinked from
 persisted per-file analysis. Session idle performs a final hash reconciliation for
 renames, deletions, or edits that were not reported by a tool hook.
 
+Graph discovery ignores generated dependency/build directories and every file or
+directory whose repository-relative path contains a segment beginning with `.`.
+The source/config allowlist is applied after this exclusion, so hidden source files
+and hidden tool state never enter either full or incremental graph updates.
+
 Manual reconciliation is also available:
 
 ```bash

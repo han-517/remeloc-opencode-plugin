@@ -10,6 +10,8 @@ from typing import Any, Dict, List, Optional
 
 from utils.graph.models import NodeType
 
+# Exact generated names retained for compatibility and readability.
+# ``is_skip_path`` additionally excludes every dot-prefixed path segment.
 SKIP_DIRS = {
     ".git",
     ".github",
@@ -34,11 +36,20 @@ SKIP_DIRS = {
 }
 
 
-def is_skip_dir(dirname: str) -> bool:
-    """Return true when any complete path segment is a generated directory."""
+def is_skip_path(pathname: str) -> bool:
+    """Return true for generated paths or repository-hidden path segments."""
 
-    normalized = dirname.replace("\\", "/")
-    return any(part in SKIP_DIRS for part in PurePath(normalized).parts)
+    normalized = pathname.replace("\\", "/")
+    return any(
+        part in SKIP_DIRS or (part.startswith(".") and part not in {".", ".."})
+        for part in PurePath(normalized).parts
+    )
+
+
+def is_skip_dir(dirname: str) -> bool:
+    """Backward-compatible alias for the shared path exclusion policy."""
+
+    return is_skip_path(dirname)
 
 
 def handle_edge_cases(code: str) -> str:
