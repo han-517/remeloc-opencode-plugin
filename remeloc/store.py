@@ -303,6 +303,12 @@ class MemoryStore:
         """Refresh the lightweight commit-message index; create no memory."""
 
         with closing(self._connect()) as connection:
+            conversion_state = {
+                str(row["sha"]): int(row["memory_created"])
+                for row in connection.execute(
+                    "SELECT sha, memory_created FROM commit_candidates"
+                ).fetchall()
+            }
             connection.execute("DELETE FROM commit_candidates_fts")
             connection.execute("DELETE FROM commit_candidates")
             for commit in commits:
@@ -312,7 +318,7 @@ class MemoryStore:
                     INSERT INTO commit_candidates(
                         sha, authored_at, author, subject, body, files_json,
                         parents_json, memory_created
-                    ) VALUES(?, ?, ?, ?, ?, ?, ?, 0)
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         commit["sha"],
@@ -322,6 +328,7 @@ class MemoryStore:
                         commit.get("body", ""),
                         json.dumps(files, ensure_ascii=False),
                         json.dumps(commit.get("parents", []), ensure_ascii=False),
+                        conversion_state.get(str(commit["sha"]), 0),
                     ),
                 )
                 connection.execute(

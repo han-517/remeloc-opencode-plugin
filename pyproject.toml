@@ -1,6 +1,6 @@
 [project]
 name = "remeloc"
-version = "0.1.0"
+version = "0.2.0"
 description = "Repository Memory and code-localization plugin for OpenCode and DevEco Code"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -46,4 +46,4 @@ include = ["remeloc*", "utils", "utils.graph*", "utils.retrieval*"]
 exclude = ["tests*", "scripts*"]
 
 [tool.setuptools.package-data]
-"remeloc" = ["assets/*.ts"]
+"remeloc" = ["assets/*.ts", "assets/commands/*.md"]

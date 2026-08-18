@@ -13,7 +13,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from remeloc.git_history import commit_patch
 from remeloc.models import AgentTask, TaskEpisode
-from remeloc.repository import ReMeLocError, git
+from remeloc.repository import ReMeLocError, git, repository_identity
 
 _SHA = re.compile(r"(?<![0-9a-f])([0-9a-f]{7,40})(?![0-9a-f])", re.I)
 SUPPORTED_AGENT_HOSTS = ("opencode", "deveco")
@@ -307,8 +307,16 @@ def load_agent_task_file(path: Path, *, repo_fingerprint: str, root: Path) -> Ag
         if task.repo_fingerprint != repo_fingerprint:
             raise ReMeLocError(f"agent task belongs to a different repository: {path}")
         return task
-    export = payload.get("export") or payload
     capture = payload.get("capture") or {}
+    captured_identity = str(capture.get("repository_identity") or "")
+    if captured_identity and captured_identity != repository_identity(root):
+        raise ReMeLocError(
+            f"agent task belongs to a different repository identity: {path}"
+        )
+    captured_root = str(capture.get("repository_root") or "")
+    if captured_root and Path(captured_root).expanduser().resolve() != root.resolve():
+        raise ReMeLocError(f"agent task belongs to a different repository root: {path}")
+    export = payload.get("export") or payload
     return normalize_opencode_export(
         export,
         repo_fingerprint=repo_fingerprint,
@@ -318,7 +326,10 @@ def load_agent_task_file(path: Path, *, repo_fingerprint: str, root: Path) -> Ag
 
 
 def agent_task_eligibility(
-    task: AgentTask, require_commit: bool = True
+    task: AgentTask,
+    require_commit: bool = True,
+    require_nonempty_patch: bool = False,
+    root: Path | None = None,
 ) -> Tuple[bool, List[str]]:
     reasons: List[str] = []
     if task.status not in ("completed", "success"):
@@ -329,6 +340,32 @@ def agent_task_eligibility(
         reasons.append("no completed code commit is associated")
     if not task.messages:
         reasons.append("conversation is empty")
+    if require_nonempty_patch:
+        patch_present = any(
+            str(snapshot.get("patch") or "").strip()
+            for snapshot in task.diff_snapshots
+        )
+        if not patch_present and root is not None:
+            for sha in task.commit_shas:
+                try:
+                    diff = git(
+                        root,
+                        [
+                            "diff-tree",
+                            "--root",
+                            "--no-commit-id",
+                            "--binary",
+                            "-p",
+                            sha,
+                        ],
+                    ).stdout
+                    if diff.strip():
+                        patch_present = True
+                        break
+                except (OSError, RuntimeError):
+                    continue
+        if not patch_present:
+            reasons.append("completed commit patch is empty")
     return not reasons, reasons
 
 

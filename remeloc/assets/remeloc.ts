@@ -303,6 +303,31 @@ function parseJsonObject(value: string): Record<string, any> | undefined {
   }
 }
 
+function isInitialized(worktree: string): boolean {
+  return existsSync(path.join(worktree, ".remeloc", "config.json")) &&
+    existsSync(path.join(worktree, ".remeloc", "memory.sqlite3"))
+}
+
+function readRemelocConfig(worktree: string): Record<string, any> {
+  try {
+    return JSON.parse(
+      readFileSync(path.join(worktree, ".remeloc", "config.json"), "utf8"),
+    ) as Record<string, any>
+  } catch {
+    return {}
+  }
+}
+
+function notInitializedResult(toolName: string, worktree: string): string {
+  return JSON.stringify({
+    ok: false,
+    error: "not_initialized",
+    tool: toolName,
+    repository_root: worktree,
+    next_action: "Run /remeloc-init in this Git repository before using ReMeLoc retrieval tools.",
+  }, null, 2)
+}
+
 function emptyMemoryResult(query: string): string {
   return JSON.stringify({
     query,
@@ -371,7 +396,11 @@ function retainedBooleanStateChannels(args: Record<string, any>): string[] {
 export const ReMeLocPlugin: Plugin = async ({ client, worktree }) => {
   const states = new Map<string, SessionState>()
   const pluginModuleURL = import.meta.url.toLowerCase()
-  const agentHost = pluginModuleURL.includes(".deveco") ? "deveco" : "opencode"
+  const agentHost =
+    pluginModuleURL.includes(".deveco") || pluginModuleURL.includes("/deveco/")
+      ? "deveco"
+      : "opencode"
+  const initialized = () => isInitialized(worktree)
 
   async function log(
     level: "debug" | "info" | "warn" | "error",
@@ -426,6 +455,9 @@ export const ReMeLocPlugin: Plugin = async ({ client, worktree }) => {
   }
 
   async function silentPostRun(sessionID: string) {
+    if (!initialized()) return
+    const config = readRemelocConfig(worktree)
+    if (config.post_run?.enabled === false) return
     const state = states.get(sessionID)
     if (!state || state.processing) return
     const currentHead = await gitText(worktree, ["rev-parse", "HEAD"])
@@ -453,6 +485,7 @@ export const ReMeLocPlugin: Plugin = async ({ client, worktree }) => {
       const capture = {
         session_id: sessionID,
         agent_host: agentHost,
+        repository_root: worktree,
         title: session.title,
         started_at: state.startedAt,
         ended_at: new Date().toISOString(),
@@ -519,6 +552,37 @@ export const ReMeLocPlugin: Plugin = async ({ client, worktree }) => {
 
   return {
     tool: {
+      remeloc_admin: tool({
+        description:
+          "Administer repository-local ReMeLoc state for global slash commands. This is separate from the eight paper retrieval tools and does not accept arbitrary shell commands.",
+        args: {
+          action: tool.schema.string(),
+          taskIds: tool.schema.array(tool.schema.string()).optional(),
+          paths: tool.schema.array(tool.schema.string()).optional(),
+          inputFiles: tool.schema.array(tool.schema.string()).optional(),
+          enabled: tool.schema.boolean().optional(),
+          host: tool.schema.string().optional(),
+        },
+        async execute(args) {
+          const allowed = new Set([
+            "init_prepare", "init_import_tasks", "status", "update",
+            "graph_rebuild", "task_list", "task_import", "issue_pr_import",
+            "post_run_set",
+          ])
+          if (!allowed.has(args.action)) {
+            throw new Error(`Unsupported ReMeLoc admin action: ${args.action}`)
+          }
+          const commandArgs = ["admin", "--action", args.action]
+          for (const taskId of args.taskIds ?? []) commandArgs.push("--task-id", taskId)
+          for (const changedPath of args.paths ?? []) commandArgs.push("--path", changedPath)
+          for (const inputFile of args.inputFiles ?? []) commandArgs.push("--input-file", inputFile)
+          if (args.enabled !== undefined) {
+            commandArgs.push("--enabled", args.enabled ? "true" : "false")
+          }
+          commandArgs.push("--host", args.host ?? "both")
+          return parseToolResult(runReMeLoc(worktree, commandArgs))
+        },
+      }),
       remeloc_classify_task: tool({
         description:
           "Classify the current task into the paper-compatible task type and subtype before experience lookup.",
@@ -527,6 +591,7 @@ export const ReMeLocPlugin: Plugin = async ({ client, worktree }) => {
           hintsText: tool.schema.string().optional(),
         },
         async execute(args, context) {
+          if (!initialized()) return notInitializedResult("remeloc_classify_task", worktree)
           const state = await stateFor(context.sessionID)
           const taskText = `${args.problemStatement}\n${args.hintsText ?? ""}`
           state.workaroundRemovalRequested =
@@ -563,6 +628,7 @@ export const ReMeLocPlugin: Plugin = async ({ client, worktree }) => {
           caseId: tool.schema.string().optional(),
         },
         async execute(args, context) {
+          if (!initialized()) return notInitializedResult("remeloc_historical_search", worktree)
           const state = await stateFor(context.sessionID)
           if (state.memoryEmpty) return emptyMemoryResult(args.query)
           if (!args.includePatch && state.historyResult) return state.historyResult
@@ -593,6 +659,7 @@ export const ReMeLocPlugin: Plugin = async ({ client, worktree }) => {
           limit: tool.schema.number().min(1).max(10).optional(),
         },
         async execute(args) {
+          if (!initialized()) return notInitializedResult("remeloc_graph_symbol_search", worktree)
           return parseToolResult(
             runReMeLoc(worktree, [
               "graph-symbol-search",
@@ -612,6 +679,7 @@ export const ReMeLocPlugin: Plugin = async ({ client, worktree }) => {
           maxLines: tool.schema.number().min(1).max(300).optional(),
         },
         async execute(args) {
+          if (!initialized()) return notInitializedResult("remeloc_graph_node_source", worktree)
           return parseToolResult(
             runReMeLoc(worktree, [
               "graph-node-source",
@@ -631,6 +699,7 @@ export const ReMeLocPlugin: Plugin = async ({ client, worktree }) => {
           maxDepth: tool.schema.number().min(0).max(4).optional(),
         },
         async execute(args, context) {
+          if (!initialized()) return notInitializedResult("remeloc_graph_relation_search", worktree)
           const result = await parseToolResult(
             runReMeLoc(worktree, [
               "graph-relation-search",
@@ -656,6 +725,7 @@ export const ReMeLocPlugin: Plugin = async ({ client, worktree }) => {
           subtype: tool.schema.string(),
         },
         async execute(args, context) {
+          if (!initialized()) return notInitializedResult("remeloc_get_experience", worktree)
           const state = await stateFor(context.sessionID)
           state.memoryAttempted = true
           if (state.experienceResult) return state.experienceResult
@@ -703,6 +773,7 @@ export const ReMeLocPlugin: Plugin = async ({ client, worktree }) => {
           limit: tool.schema.number().min(1).max(20).optional(),
         },
         async execute(args, context) {
+          if (!initialized()) return notInitializedResult("remeloc_commit_search", worktree)
           const state = await stateFor(context.sessionID)
           if (state.commitSearchAttempted) {
             const prior = state.commitSearchResult
@@ -743,6 +814,7 @@ export const ReMeLocPlugin: Plugin = async ({ client, worktree }) => {
           "Read the full patch of a relevant commit candidate and mark it as used by the current task. Conversion to memory remains deferred to post-run.",
         args: { sha: tool.schema.string().describe("Full or unique abbreviated commit SHA") },
         async execute(args, context) {
+          if (!initialized()) return notInitializedResult("remeloc_commit_expand", worktree)
           return parseToolResult(
             runReMeLoc(worktree, [
               "commit-expand",
@@ -756,6 +828,7 @@ export const ReMeLocPlugin: Plugin = async ({ client, worktree }) => {
       }),
     },
     "experimental.chat.system.transform": async (_input, output) => {
+      if (!initialized()) return
       output.system.push(
         [
           "[ReMeLoc paper-compatible retrieval protocol]",
@@ -777,6 +850,7 @@ export const ReMeLocPlugin: Plugin = async ({ client, worktree }) => {
     },
 
     "tool.execute.before": async (input, output) => {
+      if (!initialized()) return
       const toolName = input.tool.toLowerCase()
       if (toolName.startsWith("remeloc_")) return
       const shellTool = ["bash", "shell", "terminal"].some((name) => toolName.includes(name))
@@ -978,6 +1052,7 @@ export const ReMeLocPlugin: Plugin = async ({ client, worktree }) => {
 
 
     "tool.execute.after": async (input, output) => {
+      if (!initialized()) return
       const event = input as Record<string, any>
       const sessionID = event.sessionID
       if (!sessionID) return
@@ -1011,6 +1086,7 @@ export const ReMeLocPlugin: Plugin = async ({ client, worktree }) => {
     },
 
     event: async ({ event }) => {
+      if (!initialized()) return
       const value = event as unknown as Record<string, any>
       const sessionID = sessionIDFrom(value)
       if (value.type === "session.created" && sessionID) {

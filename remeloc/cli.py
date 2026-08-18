@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import argparse
 import json
-import sqlite3
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Sequence
 
+from remeloc.admin import ADMIN_ACTIONS, project_status, run_admin_action
 from remeloc.agent_tasks import (
     discover_agent_sessions,
     export_agent_session,
@@ -20,12 +20,15 @@ from remeloc.initialize import (
     initialize_repository,
 )
 from remeloc.post_run import run_post_run
+from remeloc.plugin_install import (
+    global_plugin_status,
+    install_global_plugin,
+    uninstall_global_plugin,
+)
 from remeloc.repository import (
     ReMeLocError,
     RepoLayout,
     find_repo_root,
-    load_graph,
-    read_config,
     update_and_save_graph,
 )
 from remeloc.retrieval import (
@@ -42,7 +45,7 @@ from remeloc.retrieval import (
 )
 from remeloc.store import MemoryStore
 
-DEFAULT_COMPONENTS = ["graph", "commit-index", "agent-tasks", "plugin"]
+DEFAULT_COMPONENTS = ["graph", "commit-index", "agent-tasks"]
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -152,6 +155,35 @@ def _parser() -> argparse.ArgumentParser:
     review.add_argument("--reviewer", required=True)
     review.add_argument("--reason", default="")
 
+    plugin = sub.add_parser("plugin", help="manage the user-scoped agent plugin")
+    plugin_sub = plugin.add_subparsers(dest="plugin_action", required=True)
+    for action in ("install", "status", "uninstall"):
+        command = plugin_sub.add_parser(action)
+        command.add_argument(
+            "--global",
+            action="store_true",
+            dest="global_scope",
+            help="operate on ~/.config/<host> (required)",
+        )
+        command.add_argument(
+            "--host",
+            action="append",
+            choices=(*SUPPORTED_PLUGIN_HOSTS, "both"),
+            dest="plugin_hosts",
+        )
+        if action in {"install", "uninstall"}:
+            command.add_argument("--force", action="store_true")
+
+    admin = sub.add_parser("admin", help="backend for ReMeLoc slash commands")
+    admin.add_argument("--action", required=True, choices=ADMIN_ACTIONS)
+    admin.add_argument("--task-id", action="append", default=[])
+    admin.add_argument("--path", action="append", default=[])
+    admin.add_argument("--input-file", action="append", type=Path, default=[])
+    admin.add_argument("--enabled", choices=("true", "false"))
+    admin.add_argument(
+        "--host", choices=(*SUPPORTED_PLUGIN_HOSTS, "both"), default="both"
+    )
+
     sub.add_parser("status")
     return parser
 
@@ -174,12 +206,12 @@ def _interactive_components() -> List[str]:
         ("2", "commit-index", "index commit messages and paths only"),
         ("3", "agent-tasks", "select completed agent tasks to convert"),
         ("4", "issue-pr", "import available issue/PR case exports"),
-        ("5", "plugin", "install the project-level agent plugin"),
+        ("5", "plugin", "install the deprecated project-level agent plugin"),
     ]
-    print("Select init components (comma-separated; Enter = 1,2,3,5):", file=sys.stderr)
+    print("Select init components (comma-separated; Enter = 1,2,3):", file=sys.stderr)
     for number, _, description in options:
         print(f"  {number}. {description}", file=sys.stderr)
-    raw = input("> ").strip() or "1,2,3,5"
+    raw = input("> ").strip() or "1,2,3"
     chosen = {part.strip() for part in raw.split(",")}
     return [name for number, name, _ in options if number in chosen or name in chosen]
 
@@ -286,59 +318,31 @@ def _run_init(args: argparse.Namespace, layout: RepoLayout) -> Dict[str, Any]:
         plugin_hosts=hosts,
     )
 
-def _status(layout: RepoLayout) -> Dict[str, Any]:
-    config = read_config(layout)
-    with sqlite3.connect(str(layout.database)) as connection:
-        counts = {
-            table: connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-            for table in (
-                "commit_candidates",
-                "historical_cases",
-                "historical_memories",
-                "structural_memories",
-                "imported_agent_tasks",
-                "memory_build_runs",
-            )
-        }
-    graph_status: Dict[str, Any] = {"exists": layout.graph.exists()}
-    if layout.graph.exists():
-        graph = load_graph(layout)
-        graph_status.update(
-            {
-                "schema_version": graph.graph.get("schema_version"),
-                "languages": graph.graph.get("languages") or [],
-                "files": len(graph.graph.get("file_hashes") or {}),
-                "parse_error_files": [
-                    str(node)
-                    for node, attributes in graph.nodes(data=True)
-                    if attributes.get("type") == "file" and attributes.get("parse_error")
-                ],
-                "recovered_parse_files": [
-                    str(node)
-                    for node, attributes in graph.nodes(data=True)
-                    if attributes.get("type") == "file"
-                    and attributes.get("parse_quality") == "recovered"
-                ],
-                "raw_parse_diagnostic_files": [
-                    str(node)
-                    for node, attributes in graph.nodes(data=True)
-                    if attributes.get("type") == "file"
-                    and attributes.get("raw_parse_error")
-                ],
-            }
-        )
-    return {
-        "root": str(layout.root),
-        "config": config,
-        "graph_exists": layout.graph.exists(),
-        "graph": graph_status,
-        "counts": counts,
-    }
-
-
 def run(arguments: Sequence[str] = ()) -> Dict[str, Any]:
     args = _parser().parse_args(list(arguments) if arguments else None)
+    if args.command == "plugin":
+        if not args.global_scope:
+            raise ReMeLocError("plugin management currently requires --global")
+        hosts = args.plugin_hosts or ["both"]
+        if args.plugin_action == "install":
+            return install_global_plugin(hosts, force=args.force)
+        if args.plugin_action == "status":
+            return global_plugin_status(hosts)
+        if args.plugin_action == "uninstall":
+            return uninstall_global_plugin(hosts, force=args.force)
+        raise AssertionError(args.plugin_action)
     layout = _layout(args.repo or Path.cwd())
+    if args.command == "admin":
+        enabled = None if args.enabled is None else args.enabled == "true"
+        return run_admin_action(
+            layout,
+            args.action,
+            task_ids=args.task_id,
+            paths=args.path,
+            input_files=args.input_file,
+            enabled=enabled,
+            host=args.host,
+        )
     if args.command == "init":
         return _run_init(args, layout)
     if args.command == "graph-search":
@@ -397,7 +401,7 @@ def run(arguments: Sequence[str] = ()) -> Dict[str, Any]:
             reason=args.reason,
         )
     if args.command == "status":
-        return _status(layout)
+        return project_status(layout)
     raise AssertionError(args.command)
 
 

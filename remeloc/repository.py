@@ -162,13 +162,13 @@ def default_config(root: Path) -> Dict[str, Any]:
         "schema_version": 1,
         "repo_fingerprint": repo_fingerprint(root),
         "runtime": {"python_executable": sys.executable},
-        "agent_hosts": ["opencode"],
+        "agent_hosts": ["opencode", "deveco"],
         "components": {
             "graph": True,
             "commit_index": True,
             "agent_tasks": True,
             "issue_pr": False,
-            "plugin": True,
+            "plugin": False,
         },
         "graph": {
             "schema_version": 3,
@@ -186,6 +186,7 @@ def default_config(root: Path) -> Dict[str, Any]:
             "trigger": "session.idle",
             "quiet": True,
             "require_new_commit": True,
+            "publication_policy": "direct",
         },
     }
 

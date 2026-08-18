@@ -30,102 +30,93 @@ npm install -g @deveco/deveco-code
 deveco --version
 ```
 
-## Install ReMeLoc
+## Install ReMeLoc globally
 
-Install the current GitHub version as a standalone command:
+Install the Python runtime once, then install the same packaged plugin and slash
+commands into both user configuration directories:
 
 ```bash
 uv tool install git+https://github.com/han-517/remeloc-opencode-plugin.git
+remeloc plugin install --global --host both
+remeloc plugin status --global --host both
 ```
 
-Upgrade an existing installation:
+The installer writes only ReMeLoc-owned files and a checksum manifest:
+
+```text
+~/.config/opencode/plugins/remeloc.ts
+~/.config/opencode/commands/remeloc-*.md
+~/.config/opencode/remeloc-install.json
+
+~/.config/deveco/plugins/remeloc.ts
+~/.config/deveco/commands/remeloc-*.md
+~/.config/deveco/remeloc-install.json
+```
+
+`XDG_CONFIG_HOME`, `OPENCODE_CONFIG_DIR`, and `DEVECO_CONFIG_DIR` are respected.
+Restart OpenCode/DevEco after the first install; DevEco requires a restart after
+extension changes. Upgrade and uninstall are explicit and checksum-safe:
 
 ```bash
 uv tool upgrade remeloc
+remeloc plugin install --global --host both
+remeloc plugin uninstall --global --host both
 ```
 
-For a local checkout:
+The current plugin asset targets the tested OpenCode 1.x/DevEco plugin API. The
+installer rejects an incompatible OpenCode 2.x runtime instead of silently loading
+a V1 plugin into it.
 
-```bash
-uv tool install .
-```
+## Initialize each repository with a slash command
 
-## Initialize a repository
-
-Run initialization from the Git repository in which the agent will work:
-
-```bash
-cd /path/to/repository
-
-# OpenCode (backward-compatible default)
-remeloc init --host opencode
-
-# DevEco Code
-remeloc init --host deveco
-
-# Install for both hosts
-remeloc init --host both
-```
-
-Interactive initialization can select:
-
-- code graph construction;
-- commit-message/path indexing;
-- completed OpenCode or DevEco Code Agent Tasks to convert into Memory;
-- available issue/PR exports;
-- project-level agent plugin installation.
-
-A reproducible non-interactive DevEco Code setup is:
-
-```bash
-remeloc init \
-  --host deveco \
-  --components graph,commit-index,agent-tasks,plugin \
-  --non-interactive
-```
-
-To import an already completed DevEco Code task by session ID:
-
-```bash
-remeloc init --host deveco --agent-session deveco ses_example
-```
-
-`--agent-session` accepts `opencode` or `deveco`; the legacy
-`--opencode-session` option remains accepted.
-
-To initialize selected exported tasks or issue/PR records explicitly:
-
-```bash
-remeloc init \
-  --components graph,commit-index,agent-tasks,issue-pr,plugin \
-  --agent-task /path/to/completed-task.json \
-  --issue-pr-file /path/to/issues-and-prs.jsonl \
-  --non-interactive
-```
-
-Initialization writes only repository-local state:
+Start OpenCode or DevEco in a new Git repository and run:
 
 ```text
-.remeloc/                    graph, index, Memory database, and audit logs
-.opencode/plugins/remeloc.ts OpenCode project plugin (when selected)
-.deveco/plugins/remeloc.ts   DevEco Code project plugin (when selected)
+/remeloc-init
 ```
 
-These generated host/state directories should remain untracked in the target
-repository.
+The command calls the deterministic `remeloc_admin` tool. It builds the graph,
+indexes commit messages/SHAs/touched paths without reading commit patches, and
+discovers OpenCode and DevEco Agent Tasks associated with the current repository.
+It then asks which task IDs to import; selecting none is valid. Issue/PR exports
+are not imported by default, and no project-level plugin is created.
 
-## Use in OpenCode or DevEco Code
+Initialization writes repository-local runtime state only:
 
-Start the selected host in the initialized repository:
-
-```bash
-opencode
-# or
-deveco
+```text
+.remeloc/  graph, commit metadata, Memory database, imports, backups, and logs
 ```
 
-The plugin exposes the six paper-aligned localization capabilities plus two
-lazy commit-history tools:
+ReMeLoc adds `/.remeloc/` to the local `.git/info/exclude`; it does not modify the
+tracked `.gitignore`. If an old project-local ReMeLoc plugin is found, it is moved
+to `.remeloc/backups/legacy-plugins/` and the host reports that one restart is
+required.
+
+Available global commands are:
+
+| Command | Purpose |
+| --- | --- |
+| `/remeloc-init` | Build graph/commit index and select Agent Tasks |
+| `/remeloc-status` | Show initialization, graph, sources, and Memory counts |
+| `/remeloc-update` | Incrementally reconcile graph and refresh metadata |
+| `/remeloc-graph status\|update\|rebuild` | Control the graph lifecycle |
+| `/remeloc-tasks list\|import` | Discover or import selected Agent Tasks |
+| `/remeloc-sources ...` | Refresh commits or import explicit Issue/PR files |
+| `/remeloc-post-run status\|on\|off` | Control silent post-run learning |
+
+The existing CLI remains available for automation. Its default components are now
+`graph,commit-index,agent-tasks`; project-local `plugin` initialization remains a
+deprecated compatibility option.
+
+## Runtime behavior
+
+The global plugin can load in every directory. Before `.remeloc/config.json` and
+the Memory database exist, only `remeloc_admin` is operational: the plugin does not
+inject the retrieval protocol, intercept repository tools, update a graph, or run
+Post-run. The eight visible paper-aligned retrieval tools return a structured
+`not_initialized` result. Initialization activates the full runtime dynamically.
+
+The paper-aligned tools remain unchanged:
 
 - `remeloc_classify_task`
 - `remeloc_get_experience`
@@ -136,19 +127,12 @@ lazy commit-history tools:
 - `remeloc_commit_search`
 - `remeloc_commit_expand`
 
-The intended retrieval sequence is kept explicit: classify the task, retrieve
-Historical Memory before broad source exploration, use source search to find a
-concrete candidate, then inspect graph relations before the first edit. Graph
-results are repository-relative hints; current source remains authoritative.
+`remeloc_admin` is a separate engineering control tool. It accepts a fixed action
+enum and validated paths/IDs; it cannot execute arbitrary shell commands.
 
-Useful command-line diagnostics:
-
-```bash
-remeloc status
-remeloc graph-symbol-search --query 'Index.build'
-remeloc graph-relation-search --symbol 'src/pages/Index.ets:Index.build'
-remeloc memory-search --query 'refresh state after import'
-```
+The intended retrieval sequence remains: classify the task, retrieve Historical
+Memory once, locate a concrete candidate in current source, then inspect graph
+relations before the first edit. Current source remains authoritative.
 
 ## Memory sources and lifecycle
 
@@ -159,17 +143,19 @@ The conversation and committed patch provide evidence; generic transcript text
 is not treated as a separate Memory layer.
 
 The silent post-run hook does not add a chat message. It records what evidence
-was read, what candidates were produced, and the resulting audit identifiers.
-Normal post-run output is a draft candidate. Only externally verified or
-explicitly selected initialization evidence is published as validated Memory;
-rejected candidates remain unavailable to runtime retrieval.
+was read, what candidates were produced, the publication basis, and resulting
+Memory IDs. The default direct policy stages draft records internally and publishes
+them in the same run only when the task completed without an Assistant error,
+belongs to the current repository, has a non-empty conversation, and created a
+non-empty code commit. Disabled, failed, empty-patch, or cross-repository runs do
+not become runtime-visible Memory.
 
 Commit handling stays lazy:
 
 1. `init` stores commit metadata and touched paths only.
 2. `remeloc_commit_search` finds candidates relevant to the current task.
 3. `remeloc_commit_expand` reads the selected patch.
-4. A completed, validated post-run may convert that evidence into Memory.
+4. An eligible completed direct Post-run may convert that used evidence into Memory.
 
 ## Incremental code graph
 
