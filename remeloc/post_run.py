@@ -13,7 +13,12 @@ from remeloc.agent_tasks import (
     decompose_agent_task,
     load_agent_task_file,
 )
-from remeloc.compiler import classify_task, compile_case, episode_to_case
+from remeloc.compiler import (
+    classify_task,
+    compile_case,
+    episode_to_case,
+    review_memory_build,
+)
 from remeloc.git_history import commit_to_case
 from remeloc.repository import RepoLayout, load_graph, read_config
 from remeloc.store import MemoryStore
@@ -37,10 +42,14 @@ def _write_log(
     return path
 
 
-def run_post_run(layout: RepoLayout, session_file: Path) -> Dict[str, Any]:
+def run_post_run(
+    layout: RepoLayout, session_file: Path, *, reviewer: str | None = None
+) -> Dict[str, Any]:
     """Learn without creating a host message or child conversation."""
 
     config = read_config(layout)
+    if not config.get("post_run", {}).get("enabled", True) and reviewer is None:
+        return {"ok": True, "skipped": True, "reason": "post-run is disabled"}
     store = MemoryStore(layout.database)
     store.initialize()
     task = load_agent_task_file(
@@ -69,6 +78,10 @@ def run_post_run(layout: RepoLayout, session_file: Path) -> Dict[str, Any]:
     eligible, reasons = agent_task_eligibility(
         task,
         require_commit=bool(config.get("post_run", {}).get("require_new_commit", True)),
+        require_nonempty_patch=bool(
+            config.get("agent_tasks", {}).get("require_nonempty_patch", True)
+        ),
+        root=layout.root,
     )
     log: Dict[str, Any] = {
         "run_id": run_id,
@@ -190,10 +203,8 @@ def run_post_run(layout: RepoLayout, session_file: Path) -> Dict[str, Any]:
             _now(),
             [episode.episode_id for episode in episodes],
         )
-        store.set_metadata(idempotency_key, _now())
         log["status"] = "completed"
         log["finished_at"] = _now()
-        path = _write_log(layout, task.session_id, run_id, log)
         store.record_build_run(
             {
                 "run_id": run_id,
@@ -209,10 +220,31 @@ def run_post_run(layout: RepoLayout, session_file: Path) -> Dict[str, Any]:
                 "error": "",
             }
         )
+        policy = str(config.get("post_run", {}).get("publication_policy", "draft"))
+        publish_reviewer = reviewer or (
+            "post-run-direct-policy" if policy == "direct" else ""
+        )
+        review = None
+        if publish_reviewer:
+            review = review_memory_build(
+                store=store,
+                run_id=run_id,
+                decision="validated",
+                reviewer=publish_reviewer,
+                reason=(
+                    "eligible completed task with matching repository, non-empty "
+                    "conversation, and non-empty committed patch"
+                ),
+            )
+            log["status"] = "published"
+            log["review"] = review
+        store.set_metadata(idempotency_key, _now())
+        path = _write_log(layout, task.session_id, run_id, log)
         return {
             "ok": True,
             "run_id": run_id,
-            "review_status": "draft",
+            "review_status": "validated" if review else "draft",
+            "review": review,
             "log": str(path),
             **log["generated"],
         }
