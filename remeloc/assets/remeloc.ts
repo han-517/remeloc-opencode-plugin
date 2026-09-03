@@ -463,6 +463,13 @@ export const ReMeLocPlugin: Plugin = async ({ client, worktree }) => {
         tool_events: state.toolEvents,
         diff_snapshots: state.diffSnapshots,
         validation: { has_error: hasError, committed: commitShas.length > 0 },
+        classification: state.classification
+          ? {
+              task_type: state.classification.taskType,
+              subtype: state.classification.subtype,
+              source: "session_tool",
+            }
+          : undefined,
         task_text: process.env.REMELOC_TASK_TEXT,
         status: hasError ? "failed" : "completed",
       }
@@ -506,7 +513,11 @@ export const ReMeLocPlugin: Plugin = async ({ client, worktree }) => {
       state.workaroundIdentifiers = undefined
       state.commitSearchAttempted = undefined
       state.commitSearchResult = undefined
-      await log("info", "silent post-run completed", { sessionID, capturePath })
+      await log("info", "silent post-run completed", {
+        sessionID,
+        capturePath,
+        result: parseJsonObject(result.stdout) ?? result.stdout.trim(),
+      })
     } catch (error) {
       await log("error", "silent post-run raised an error", {
         sessionID,
@@ -740,12 +751,28 @@ export const ReMeLocPlugin: Plugin = async ({ client, worktree }) => {
       }),
       remeloc_commit_expand: tool({
         description:
-          "Read the full patch of a relevant commit candidate and mark it as used by the current task. Conversion to memory remains deferred to post-run.",
+          "Read the full patch of at most one relevant commit candidate. Reading alone does not make it memory evidence.",
         args: { sha: tool.schema.string().describe("Full or unique abbreviated commit SHA") },
         async execute(args, context) {
           return parseToolResult(
             runReMeLoc(worktree, [
               "commit-expand",
+              "--sha",
+              args.sha,
+              "--session-id",
+              context.sessionID,
+            ]),
+          )
+        },
+      }),
+      remeloc_commit_confirm: tool({
+        description:
+          "Confirm that the expanded commit materially informed the final solution, making it eligible for silent post-run conversion.",
+        args: { sha: tool.schema.string().describe("The previously expanded commit SHA") },
+        async execute(args, context) {
+          return parseToolResult(
+            runReMeLoc(worktree, [
+              "commit-confirm",
               "--sha",
               args.sha,
               "--session-id",
@@ -765,7 +792,7 @@ export const ReMeLocPlugin: Plugin = async ({ client, worktree }) => {
           "3. Use ordinary Read/Grep/Glob to find a concrete repository-relative file or symbol before graph tools.",
           "4. Then use graph_symbol_search if the exact node ID is unknown, and graph_relation_search on one returned concrete class/function/method to check callers/callees/containers/inheritance before the first edit. Never treat a fuzzy relation result as the requested symbol. A file-level or ambiguous result does not satisfy this check. The hook rejects every source edit until a sufficient relation check is completed (or an exact lookup reports symbol_not_found). Current live source is authoritative.",
           "5. If memory is empty or graph lookup fails, stop retrying and continue with narrow ordinary source inspection.",
-          "6. Commit search is metadata-only and may run at most once. If an exact SHA is already known, call remeloc_commit_expand directly without searching. Expand at most one clearly relevant commit; if search is empty, stop history lookup and return to current source. Memory conversion remains deferred to silent post-run.",
+          "6. Commit search is metadata-only and may run at most once. Expand at most one clearly relevant commit. Only if that patch materially informed the final solution, call remeloc_commit_confirm for the same SHA; reading or expanding alone is never enough for memory conversion. If search is empty or the patch is not used, do not confirm it.",
           "7. Prefer the smallest change in existing control flow. Do not invent new cross-layer events, APIs, error codes, or platform constants; verify them from current source, repository history, or authoritative local evidence.",
           "7a. When an existing action produces an unwanted side effect only under some condition, first put that condition around the existing side effect at its producer. Bug-fix edits that introduce replacement cross-layer events, listeners, or reactive watchers are blocked by default; an explicitly authorized run may set REMELOC_ALLOW_BUGFIX_ARCHITECTURE=1.",
           "7b. When the task removes a workaround or state channel, grep each discovered workaround identifier before commit and delete obsolete declarations, providers, consumers, watchers, and guards, not only assignments.",

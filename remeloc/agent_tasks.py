@@ -46,6 +46,61 @@ def _changed_path(tool: str, payload: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+def _normalize_classification(value: Any) -> Dict[str, str]:
+    if not isinstance(value, dict):
+        return {}
+    task_type = str(value.get("task_type") or value.get("taskType") or "").strip()
+    subtype = str(value.get("subtype") or "").strip()
+    if not task_type or not subtype:
+        return {}
+    result = {"task_type": task_type, "subtype": subtype}
+    source = str(value.get("source") or "").strip()
+    if source:
+        result["source"] = source
+    return result
+
+
+def _classification_from_tool_events(
+    tool_events: Sequence[Dict[str, Any]],
+) -> Dict[str, str]:
+    """Recover classification from older captures with partial tool events."""
+
+    for event in reversed(tool_events):
+        tool = str(event.get("tool") or "").lower()
+        if any(name in tool for name in ("get_experience", "historical_search")):
+            classification = _normalize_classification(event.get("input"))
+            if classification:
+                classification.setdefault("source", "session_tool_input")
+                return classification
+        if "classify_task" not in str(event.get("tool") or "").lower():
+            continue
+        output = event.get("output")
+        if isinstance(output, str):
+            try:
+                output = json.loads(output)
+            except json.JSONDecodeError:
+                continue
+        classification = _normalize_classification(output)
+        if classification:
+            classification.setdefault("source", "session_tool_output")
+            return classification
+    return {}
+
+
+def _task_summary_from_tool_events(tool_events: Sequence[Dict[str, Any]]) -> str:
+    for event in reversed(tool_events):
+        if "classify_task" not in str(event.get("tool") or "").lower():
+            continue
+        payload = event.get("input")
+        if not isinstance(payload, dict):
+            continue
+        for key in ("problemStatement", "problem_statement"):
+            value = str(payload.get(key) or "").strip()
+            if value:
+                return value
+    return ""
+
+
 def normalize_opencode_export(
     payload: Dict[str, Any],
     *,
@@ -133,7 +188,8 @@ def normalize_opencode_export(
 
     last_assistant = next(
         (
-            message for message in reversed(normalized_messages)
+            message
+            for message in reversed(normalized_messages)
             if message.get("role") == "assistant"
         ),
         None,
@@ -168,20 +224,30 @@ def normalize_opencode_export(
         diff_snapshots.append(
             {"created_at": ended_at, "kind": "unified_patch", "patch": patch}
         )
+    classification = _normalize_classification(capture.get("classification"))
+    if not classification:
+        classification = _classification_from_tool_events(tool_events)
 
+    task_summary = str(
+        capture.get("task_summary")
+        or captured_task_text
+        or _task_summary_from_tool_events(tool_events)
+    ).strip()
     return AgentTask(
         session_id=session_id,
         repo_fingerprint=repo_fingerprint,
         started_at=started_at,
         ended_at=ended_at,
-        title=captured_task_text.splitlines()[0][:200]
-        if captured_task_text
+        title=task_summary.splitlines()[0][:200]
+        if task_summary
         else str(session.get("title") or capture.get("title") or session_id),
         agent_host=str(capture.get("agent_host") or "opencode"),
         messages=normalized_messages,
+        task_summary=task_summary,
         tool_events=tool_events,
         diff_snapshots=diff_snapshots,
         commit_shas=list(dict.fromkeys(commit_shas)),
+        classification=classification,
         validation=validation,
         status="failed" if has_error else str(capture.get("status") or "completed"),
     )
@@ -259,9 +325,7 @@ def discover_agent_sessions(
     return list(sessions) if isinstance(sessions, list) else []
 
 
-def export_agent_session(
-    root: Path, session_id: str, *, host: str
-) -> Dict[str, Any]:
+def export_agent_session(root: Path, session_id: str, *, host: str) -> Dict[str, Any]:
     """Export a session from an OpenCode-compatible host CLI."""
 
     executable = _agent_host_executable(host)
@@ -277,11 +341,15 @@ def export_agent_session(
         errors="replace",
     )
     if result.returncode != 0:
-        raise ReMeLocError(result.stderr.strip() or f"{host} export {session_id} failed")
+        raise ReMeLocError(
+            result.stderr.strip() or f"{host} export {session_id} failed"
+        )
     try:
         payload = json.loads(result.stdout)
     except json.JSONDecodeError as error:
-        raise ReMeLocError(f"invalid {host} export for {session_id}: {error}") from error
+        raise ReMeLocError(
+            f"invalid {host} export for {session_id}: {error}"
+        ) from error
     if not isinstance(payload, dict):
         raise ReMeLocError(f"{host} export {session_id} was not a JSON object")
     return payload
@@ -405,7 +473,8 @@ def decompose_agent_task(task: AgentTask, root: Path) -> List[TaskEpisode]:
             all_files = sorted(_paths_from_snapshots(task.diff_snapshots))
         specs.append(
             {
-                "task_text": "\n\n".join(message["text"] for message in user_messages)
+                "task_text": task.task_summary
+                or "\n\n".join(message["text"] for message in user_messages)
                 or task.title,
                 "message_ids": [message["id"] for message in user_messages],
                 "tool_event_ids": [str(event.get("id")) for event in task.tool_events],
@@ -426,7 +495,12 @@ def decompose_agent_task(task: AgentTask, root: Path) -> List[TaskEpisode]:
             patch = _patch_from_snapshots(
                 task.diff_snapshots, set(spec["changed_files"])
             )
-        seed = f"{task.session_id}:{index}:{spec['task_text']}:{','.join(spec['changed_files'])}"
+        # Generated prose belongs in the evidence payload, not its identity. Include
+        # durable code evidence as a guard against episode-order collisions.
+        evidence_key = "|".join(
+            [",".join(sorted(shas)), ",".join(sorted(spec["changed_files"]))]
+        )
+        seed = f"{task.repo_fingerprint}:{task.session_id}:{index}:{evidence_key}"
         episode_id = "episode:" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:20]
         episodes.append(
             TaskEpisode(
@@ -442,6 +516,9 @@ def decompose_agent_task(task: AgentTask, root: Path) -> List[TaskEpisode]:
                 patch=patch,
                 patch_hunk_ids=_patch_hunk_ids(patch),
                 commit_shas=shas,
+                task_type=task.classification.get("task_type", "feature_request"),
+                subtype=task.classification.get("subtype", "general"),
+                classification=dict(task.classification),
                 validation=dict(task.validation),
                 decomposition_confidence=0.9 if shas else 0.65,
             )

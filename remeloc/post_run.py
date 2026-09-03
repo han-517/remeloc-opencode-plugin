@@ -13,10 +13,16 @@ from remeloc.agent_tasks import (
     decompose_agent_task,
     load_agent_task_file,
 )
-from remeloc.compiler import classify_task, compile_case, episode_to_case
+from remeloc.compiler import (
+    classify_task,
+    compile_case,
+    episode_to_case,
+    review_memory_build,
+)
 from remeloc.git_history import commit_to_case
 from remeloc.repository import RepoLayout, load_graph, read_config
 from remeloc.store import MemoryStore
+from remeloc.version import MEMORY_PIPELINE_VERSION, runtime_build_info
 
 
 def _now() -> str:
@@ -37,10 +43,20 @@ def _write_log(
     return path
 
 
-def run_post_run(layout: RepoLayout, session_file: Path) -> Dict[str, Any]:
+def run_post_run(
+    layout: RepoLayout,
+    session_file: Path,
+    *,
+    auto_validate: Optional[bool] = None,
+    force: bool = False,
+) -> Dict[str, Any]:
     """Learn without creating a host message or child conversation."""
 
     config = read_config(layout)
+    post_config = config.get("post_run", {})
+    runtime = runtime_build_info()
+    if auto_validate is None:
+        auto_validate = bool(post_config.get("auto_validate", True))
     store = MemoryStore(layout.database)
     store.initialize()
     task = load_agent_task_file(
@@ -53,12 +69,15 @@ def run_post_run(layout: RepoLayout, session_file: Path) -> Dict[str, Any]:
     current_head = _capture_value(session_file, "current_head") or (
         task.commit_shas[-1] if task.commit_shas else source_hash[:12]
     )
-    run_seed = f"{task.session_id}:{current_head}:{source_hash}"
+    build_id = runtime["build_id"]
+    run_seed = f"{MEMORY_PIPELINE_VERSION}:{build_id}:{task.session_id}:{current_head}:{source_hash}"
+    if force:
+        run_seed += f":force:{_now()}"
     run_id = hashlib.sha256(run_seed.encode("utf-8")).hexdigest()[:20]
-    idempotency_key = f"post_run:{task.session_id}:{current_head}"
+    idempotency_key = f"post_run:{MEMORY_PIPELINE_VERSION}:{build_id}:{task.session_id}:{current_head}:{source_hash[:12]}"
     started_at = _now()
 
-    if store.get_metadata(idempotency_key):
+    if not force and store.get_metadata(idempotency_key):
         return {
             "ok": True,
             "skipped": True,
@@ -75,6 +94,8 @@ def run_post_run(layout: RepoLayout, session_file: Path) -> Dict[str, Any]:
         "session_id": task.session_id,
         "agent_host": task.agent_host,
         "status": "running",
+        "runtime": runtime,
+        "classification": dict(task.classification),
         "started_at": started_at,
         "finished_at": "",
         "reads": [
@@ -88,6 +109,7 @@ def run_post_run(layout: RepoLayout, session_file: Path) -> Dict[str, Any]:
             "historical_cases": [],
             "historical_memories": [],
             "structural_memories": [],
+            "historical_memory_candidates": [],
         },
         "skipped": [],
         "error": "",
@@ -113,23 +135,31 @@ def run_post_run(layout: RepoLayout, session_file: Path) -> Dict[str, Any]:
             )
 
         episodes = decompose_agent_task(task, layout.root)
+        if bool(
+            config.get("agent_tasks", {}).get("require_nonempty_patch", True)
+        ) and not any(episode.patch.strip() for episode in episodes):
+            reason = "completed task has no non-empty patch evidence"
+            log["status"] = "skipped"
+            log["finished_at"] = _now()
+            log["skipped"].append(reason)
+            path = _write_log(layout, task.session_id, run_id, log)
+            return {"ok": True, "skipped": True, "reasons": [reason], "log": str(path)}
+        log["cleanup"] = store.remove_unpublished_session_artifacts(task.session_id)
         max_structural = min(
             5,
-            int(
-                config.get("agent_tasks", {}).get("max_structural_per_task", 5)
-            ),
+            int(config.get("agent_tasks", {}).get("max_structural_per_task", 5)),
         )
-        remaining = max_structural
+        agent_remaining = max_structural
         for episode in episodes:
             case = episode_to_case(episode)
             built = compile_case(
                 store=store,
                 case=case,
                 graph=graph,
-                max_structural=max(0, remaining),
+                max_structural=max(0, agent_remaining),
                 publication_status="draft",
             )
-            remaining -= len(built.structural_memory_ids)
+            agent_remaining -= len(built.structural_memory_ids)
             _merge_build(log, built.to_dict())
 
         task_text = (
@@ -140,7 +170,16 @@ def run_post_run(layout: RepoLayout, session_file: Path) -> Dict[str, Any]:
             )
             or task.title
         )
-        task_type, subtype = classify_task(task_text)
+        task_type = str(task.classification.get("task_type") or "").strip()
+        subtype = str(task.classification.get("subtype") or "").strip()
+        if not task_type or not subtype:
+            task_type, subtype = classify_task(task_text)
+        commit_remaining = min(
+            5, int(post_config.get("max_structural_from_commits", 2))
+        )
+        relevance_paths = sorted(
+            {path for episode in episodes for path in episode.changed_files}
+        )
         seen_commits = set()
         for usage in store.eligible_commit_usage(task.session_id):
             sha = usage["sha"]
@@ -175,10 +214,12 @@ def run_post_run(layout: RepoLayout, session_file: Path) -> Dict[str, Any]:
                 store=store,
                 case=commit_case,
                 graph=graph,
-                max_structural=max(0, remaining),
+                max_structural=max(0, commit_remaining),
                 publication_status="draft",
+                relevance_paths=relevance_paths,
+                relevance_text=task_text,
             )
-            remaining -= len(built.structural_memory_ids)
+            commit_remaining -= len(built.structural_memory_ids)
 
             _merge_build(log, built.to_dict())
 
@@ -190,7 +231,6 @@ def run_post_run(layout: RepoLayout, session_file: Path) -> Dict[str, Any]:
             _now(),
             [episode.episode_id for episode in episodes],
         )
-        store.set_metadata(idempotency_key, _now())
         log["status"] = "completed"
         log["finished_at"] = _now()
         path = _write_log(layout, task.session_id, run_id, log)
@@ -204,15 +244,36 @@ def run_post_run(layout: RepoLayout, session_file: Path) -> Dict[str, Any]:
                 "input": {
                     "session_file": str(session_file),
                     "source_hash": source_hash,
+                    "runtime": runtime,
                 },
                 "output": log["generated"],
                 "error": "",
             }
         )
+        review_status = "draft"
+        if auto_validate:
+            review = review_memory_build(
+                store=store,
+                run_id=run_id,
+                decision="validated",
+                reviewer="post-run-quality-gate",
+                reason="completed task with commit, no error, and non-empty patch",
+            )
+            log["generated"]["historical_memories"] = list(
+                dict.fromkeys(review["historical_memories"])
+            )
+            log["review"] = review
+            review_status = "validated"
+            log["status"] = "validated"
+        else:
+            log["review"] = {"decision": "draft", "reviewer": ""}
+        store.update_build_run_output(run_id, log["generated"])
+        store.set_metadata(idempotency_key, _now())
+        path = _write_log(layout, task.session_id, run_id, log)
         return {
             "ok": True,
             "run_id": run_id,
-            "review_status": "draft",
+            "review_status": review_status,
             "log": str(path),
             **log["generated"],
         }
@@ -250,7 +311,12 @@ def _capture_value(path: Path, key: str) -> str:
 
 def _merge_build(log: Dict[str, Any], built: Dict[str, Any]) -> None:
     log["generated"]["historical_cases"].extend(built["historical_case_ids"])
+    log["generated"]["historical_memory_candidates"].extend(
+        built["historical_memory_candidate_keys"]
+    )
     log["generated"]["historical_memories"].extend(built["historical_memory_keys"])
     log["generated"]["structural_memories"].extend(built["structural_memory_ids"])
+    for key in log["generated"]:
+        log["generated"][key] = list(dict.fromkeys(log["generated"][key]))
     log["reads"].extend(built["reads"])
     log["skipped"].extend(built["skipped"])

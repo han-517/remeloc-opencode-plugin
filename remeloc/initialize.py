@@ -122,7 +122,7 @@ def initialize_repository(
     if "agent-tasks" in components:
         imports = []
         for path in agent_task_files:
-            built = run_post_run(layout, path.resolve())
+            built = run_post_run(layout, path.resolve(), auto_validate=False)
             if built.get("ok") and built.get("run_id") and not built.get("skipped"):
                 built["review"] = review_memory_build(
                     store=store,
@@ -140,9 +140,7 @@ def initialize_repository(
     return result
 
 
-def install_agent_plugins(
-    layout: RepoLayout, hosts: Sequence[str]
-) -> Dict[str, Any]:
+def install_agent_plugins(layout: RepoLayout, hosts: Sequence[str]) -> Dict[str, Any]:
     """Install the host-neutral TypeScript plugin for selected agent hosts."""
 
     source_candidates = [
@@ -156,9 +154,7 @@ def install_agent_plugins(
     for host in dict.fromkeys(hosts):
         if host not in PLUGIN_DIRECTORIES:
             raise ValueError(f"unsupported plugin host: {host}")
-        destination = (
-            layout.root / PLUGIN_DIRECTORIES[host] / "plugins" / "remeloc.ts"
-        )
+        destination = layout.root / PLUGIN_DIRECTORIES[host] / "plugins" / "remeloc.ts"
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, destination)
         installed[host] = str(destination)

@@ -30,10 +30,12 @@ from remeloc.repository import (
 )
 from remeloc.retrieval import (
     classify_current_task,
+    commit_confirm,
     commit_expand,
     commit_search,
     get_experience,
     graph_node_source,
+    graph_path_context,
     graph_relation_search,
     graph_search,
     graph_symbol_search,
@@ -41,6 +43,7 @@ from remeloc.retrieval import (
     memory_search,
 )
 from remeloc.store import MemoryStore
+from remeloc.version import runtime_build_info
 
 DEFAULT_COMPONENTS = ["graph", "commit-index", "agent-tasks", "plugin"]
 
@@ -88,6 +91,19 @@ def _parser() -> argparse.ArgumentParser:
     symbol = sub.add_parser("graph-symbol-search")
     symbol.add_argument("--query", required=True)
     symbol.add_argument("--limit", type=int, default=10)
+
+    path_context = sub.add_parser(
+        "graph-path-context",
+        help="return bounded structural context for exact repository paths",
+    )
+    path_context.add_argument(
+        "--path",
+        action="append",
+        required=True,
+        help="exact repository-relative POSIX path; repeat for multiple paths",
+    )
+    path_context.add_argument("--max-neighbors", type=int, default=3)
+    path_context.add_argument("--max-facts", type=int, default=6)
 
     relation = sub.add_parser("graph-relation-search")
     relation.add_argument("--symbol", required=True)
@@ -139,18 +155,23 @@ def _parser() -> argparse.ArgumentParser:
     expand.add_argument("--sha", required=True)
     expand.add_argument("--session-id", required=True)
 
+    confirm = sub.add_parser("commit-confirm")
+    confirm.add_argument("--sha", required=True)
+    confirm.add_argument("--session-id", required=True)
+
     post = sub.add_parser("post-run")
     post.add_argument("--session-file", required=True, type=Path)
 
+    post.add_argument("--force", action="store_true")
     review = sub.add_parser(
         "memory-review", help="validate or reject one silent post-run candidate"
     )
     review.add_argument("--run-id", required=True)
-    review.add_argument(
-        "--decision", required=True, choices=("validated", "rejected")
-    )
+    review.add_argument("--decision", required=True, choices=("validated", "rejected"))
     review.add_argument("--reviewer", required=True)
     review.add_argument("--reason", default="")
+    rebuild = sub.add_parser("memory-rebuild")
+    rebuild.add_argument("--session-file", required=True, type=Path)
 
     sub.add_parser("status")
     return parser
@@ -210,7 +231,9 @@ def _interactive_agent_tasks(layout: RepoLayout, hosts: Sequence[str]) -> List[P
             for session in discover_agent_sessions(layout.root, host=host)
         )
     if not local and not sessions:
-        print("No local captures or agent-host sessions were discovered.", file=sys.stderr)
+        print(
+            "No local captures or agent-host sessions were discovered.", file=sys.stderr
+        )
         return []
     choices: List[Any] = []
     print(
@@ -246,9 +269,7 @@ def _interactive_agent_tasks(layout: RepoLayout, hosts: Sequence[str]) -> List[P
 def _run_init(args: argparse.Namespace, layout: RepoLayout) -> Dict[str, Any]:
     requested_hosts = list(dict.fromkeys(args.hosts or ["opencode"]))
     hosts = (
-        list(SUPPORTED_PLUGIN_HOSTS)
-        if "both" in requested_hosts
-        else requested_hosts
+        list(SUPPORTED_PLUGIN_HOSTS) if "both" in requested_hosts else requested_hosts
     )
     if args.components:
         components = _parse_components(args.components)
@@ -286,6 +307,7 @@ def _run_init(args: argparse.Namespace, layout: RepoLayout) -> Dict[str, Any]:
         plugin_hosts=hosts,
     )
 
+
 def _status(layout: RepoLayout) -> Dict[str, Any]:
     config = read_config(layout)
     with sqlite3.connect(str(layout.database)) as connection:
@@ -311,7 +333,8 @@ def _status(layout: RepoLayout) -> Dict[str, Any]:
                 "parse_error_files": [
                     str(node)
                     for node, attributes in graph.nodes(data=True)
-                    if attributes.get("type") == "file" and attributes.get("parse_error")
+                    if attributes.get("type") == "file"
+                    and attributes.get("parse_error")
                 ],
                 "recovered_parse_files": [
                     str(node)
@@ -330,6 +353,7 @@ def _status(layout: RepoLayout) -> Dict[str, Any]:
     return {
         "root": str(layout.root),
         "config": config,
+        "runtime": runtime_build_info(),
         "graph_exists": layout.graph.exists(),
         "graph": graph_status,
         "counts": counts,
@@ -357,6 +381,13 @@ def run(arguments: Sequence[str] = ()) -> Dict[str, Any]:
         )
     if args.command == "graph-symbol-search":
         return graph_symbol_search(layout, args.query, max_results=args.limit)
+    if args.command == "graph-path-context":
+        return graph_path_context(
+            layout,
+            args.path,
+            max_neighbors=args.max_neighbors,
+            max_facts=args.max_facts,
+        )
     if args.command == "graph-relation-search":
         return graph_relation_search(layout, args.symbol, max_depth=args.max_depth)
     if args.command == "graph-node-source":
@@ -384,8 +415,12 @@ def run(arguments: Sequence[str] = ()) -> Dict[str, Any]:
         return commit_search(layout, args.query, args.session_id, limit=args.limit)
     if args.command == "commit-expand":
         return commit_expand(layout, args.sha, args.session_id)
+    if args.command == "commit-confirm":
+        return commit_confirm(layout, args.sha, args.session_id)
     if args.command == "post-run":
-        return run_post_run(layout, args.session_file.resolve())
+        return run_post_run(layout, args.session_file.resolve(), force=args.force)
+    if args.command == "memory-rebuild":
+        return run_post_run(layout, args.session_file.resolve(), force=True)
     if args.command == "memory-review":
         store = MemoryStore(layout.database)
         store.initialize()
@@ -408,7 +443,10 @@ def main() -> None:
         if result.get("ok") is False:
             raise SystemExit(1)
     except (ReMeLocError, FileNotFoundError, ValueError, IndexError) as error:
-        print(json.dumps({"ok": False, "error": str(error)}, ensure_ascii=False), file=sys.stderr)
+        print(
+            json.dumps({"ok": False, "error": str(error)}, ensure_ascii=False),
+            file=sys.stderr,
+        )
         raise SystemExit(2) from error
 
 

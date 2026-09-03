@@ -244,7 +244,9 @@ class MemoryStore:
                             merged_content,
                             json.dumps(evidence_ids, ensure_ascii=False),
                             merged_status,
-                            max(str(row["last_updated"]), str(existing["last_updated"])),
+                            max(
+                                str(row["last_updated"]), str(existing["last_updated"])
+                            ),
                             new_key,
                         ),
                     )
@@ -267,7 +269,10 @@ class MemoryStore:
                     (new, row["owner_node_id"], row["content_hash"]),
                 ).fetchone()
                 if existing is not None and existing["memory_id"] != row["memory_id"]:
-                    if row["status"] == "validated" and existing["status"] != "validated":
+                    if (
+                        row["status"] == "validated"
+                        and existing["status"] != "validated"
+                    ):
                         existing_payload = json.loads(existing["payload_json"])
                         existing_payload["status"] = "validated"
                         connection.execute(
@@ -286,7 +291,11 @@ class MemoryStore:
                     connection.execute(
                         "UPDATE structural_memories SET repo_fingerprint = ?, "
                         "payload_json = ? WHERE memory_id = ?",
-                        (new, json.dumps(payload, ensure_ascii=False), row["memory_id"]),
+                        (
+                            new,
+                            json.dumps(payload, ensure_ascii=False),
+                            row["memory_id"],
+                        ),
                     )
                 counts["structural_memories"] += 1
 
@@ -500,6 +509,59 @@ class MemoryStore:
         payload["status"] = row["status"]
         return HistoricalCase.from_dict(payload)
 
+    def list_agent_task_cases(self, session_id: str) -> List[HistoricalCase]:
+        """Return every case derived from one agent session, regardless of status."""
+
+        with closing(self._connect()) as connection:
+            rows = connection.execute(
+                """
+                SELECT payload_json, status FROM historical_cases
+                WHERE source_type = 'agent_task'
+                ORDER BY created_at, case_id
+                """
+            ).fetchall()
+        cases: List[HistoricalCase] = []
+        for row in rows:
+            payload = json.loads(row["payload_json"])
+            if str(payload.get("source_session_id") or "") != session_id:
+                continue
+            payload["status"] = row["status"]
+            cases.append(HistoricalCase.from_dict(payload))
+        return cases
+
+    def delete_case_artifacts(self, case_ids: Sequence[str]) -> Dict[str, int]:
+        """Delete superseded cases and their Structural Memories atomically."""
+
+        unique_ids = list(dict.fromkeys(str(case_id) for case_id in case_ids))
+        if not unique_ids:
+            return {"historical_cases": 0, "structural_memories": 0}
+        placeholders = ", ".join("?" for _ in unique_ids)
+        with closing(self._connect()) as connection:
+            structural_count = int(
+                connection.execute(
+                    f"SELECT COUNT(*) FROM structural_memories "
+                    f"WHERE source_id IN ({placeholders})",
+                    unique_ids,
+                ).fetchone()[0]
+            )
+            connection.execute(
+                f"DELETE FROM structural_memories WHERE source_id IN ({placeholders})",
+                unique_ids,
+            )
+            connection.execute(
+                f"DELETE FROM historical_cases_fts WHERE case_id IN ({placeholders})",
+                unique_ids,
+            )
+            connection.execute(
+                f"DELETE FROM historical_cases WHERE case_id IN ({placeholders})",
+                unique_ids,
+            )
+            connection.commit()
+        return {
+            "historical_cases": len(unique_ids),
+            "structural_memories": structural_count,
+        }
+
     def search_historical_cases(
         self, query: str, limit: int = 8
     ) -> List[HistoricalCase]:
@@ -712,6 +774,54 @@ class MemoryStore:
             )
             connection.commit()
 
+    def remove_unpublished_session_artifacts(self, session_id: str) -> Dict[str, int]:
+        """Remove only draft/rejected artifacts for a session before rebuilding."""
+
+        with closing(self._connect()) as connection:
+            rows = connection.execute(
+                """
+                SELECT case_id, payload_json FROM historical_cases
+                WHERE status != 'validated'
+                """
+            ).fetchall()
+            case_ids: List[str] = []
+            for row in rows:
+                try:
+                    payload = json.loads(row["payload_json"])
+                except json.JSONDecodeError:
+                    continue
+                if str(payload.get("source_session_id") or "") == session_id:
+                    case_ids.append(str(row["case_id"]))
+            if not case_ids:
+                return {"historical_cases": 0, "structural_memories": 0}
+            placeholders = ", ".join("?" for _ in case_ids)
+            structural_count = connection.execute(
+                f"""
+                SELECT COUNT(*) FROM structural_memories
+                WHERE source_id IN ({placeholders}) AND status != 'validated'
+                """,
+                case_ids,
+            ).fetchone()[0]
+            connection.execute(
+                f"""DELETE FROM structural_memories
+                WHERE source_id IN ({placeholders}) AND status != 'validated'""",
+                case_ids,
+            )
+            connection.execute(
+                f"DELETE FROM historical_cases_fts WHERE case_id IN ({placeholders})",
+                case_ids,
+            )
+            connection.execute(
+                f"""DELETE FROM historical_cases
+                WHERE case_id IN ({placeholders}) AND status != 'validated'""",
+                case_ids,
+            )
+            connection.commit()
+        return {
+            "historical_cases": len(case_ids),
+            "structural_memories": int(structural_count),
+        }
+
     def record_agent_task_import(
         self,
         session_id: str,
@@ -775,8 +885,37 @@ class MemoryStore:
             )
             connection.commit()
 
+    def commit_usage(
+        self,
+        session_id: str,
+        states: Sequence[str],
+    ) -> List[Dict[str, Any]]:
+        if not states:
+            return []
+        placeholders = ", ".join("?" for _ in states)
+        with closing(self._connect()) as connection:
+            rows = connection.execute(
+                f"""
+                SELECT source_id, state, occurred_at, details_json
+                FROM evidence_usage
+                WHERE session_id = ? AND source_type = 'commit'
+                  AND state IN ({placeholders})
+                ORDER BY occurred_at
+                """,
+                (session_id, *states),
+            ).fetchall()
+        return [
+            {
+                "sha": row["source_id"],
+                "state": row["state"],
+                "occurred_at": row["occurred_at"],
+                "details": json.loads(row["details_json"]),
+            }
+            for row in rows
+        ]
+
     def eligible_commit_usage(self, session_id: str) -> List[Dict[str, Any]]:
-        """Return commits actually expanded/confirmed/applied in this session."""
+        """Return commits explicitly confirmed or applied in this session."""
 
         with closing(self._connect()) as connection:
             rows = connection.execute(
@@ -784,7 +923,7 @@ class MemoryStore:
                 SELECT source_id, state, occurred_at, details_json
                 FROM evidence_usage
                 WHERE session_id = ? AND source_type = 'commit'
-                  AND state IN ('expanded', 'source_confirmed', 'applied')
+                  AND state IN ('source_confirmed', 'applied')
                 ORDER BY occurred_at
                 """,
                 (session_id,),
@@ -820,6 +959,15 @@ class MemoryStore:
                 ),
             )
             connection.commit()
+
+    def update_build_run_output(self, run_id: str, output: Dict[str, Any]) -> None:
+        with closing(self._connect()) as connection:
+            connection.execute(
+                "UPDATE memory_build_runs SET output_json = ? WHERE run_id = ?",
+                (json.dumps(output, ensure_ascii=False), run_id),
+            )
+            connection.commit()
+
     def get_build_run(self, run_id: str) -> Optional[Dict[str, Any]]:
         with closing(self._connect()) as connection:
             row = connection.execute(
@@ -837,9 +985,11 @@ class MemoryStore:
             row = connection.execute(
                 "SELECT * FROM memory_build_reviews WHERE run_id = ?", (run_id,)
             ).fetchone()
-        return None if row is None else {
-            key: str(value) for key, value in dict(row).items()
-        }
+        return (
+            None
+            if row is None
+            else {key: str(value) for key, value in dict(row).items()}
+        )
 
     def record_build_review(
         self,
