@@ -35,6 +35,7 @@ from remeloc.retrieval import (
     commit_search,
     get_experience,
     graph_node_source,
+    graph_path_context,
     graph_relation_search,
     graph_search,
     graph_symbol_search,
@@ -90,6 +91,19 @@ def _parser() -> argparse.ArgumentParser:
     symbol = sub.add_parser("graph-symbol-search")
     symbol.add_argument("--query", required=True)
     symbol.add_argument("--limit", type=int, default=10)
+
+    path_context = sub.add_parser(
+        "graph-path-context",
+        help="return bounded structural context for exact repository paths",
+    )
+    path_context.add_argument(
+        "--path",
+        action="append",
+        required=True,
+        help="exact repository-relative POSIX path; repeat for multiple paths",
+    )
+    path_context.add_argument("--max-neighbors", type=int, default=3)
+    path_context.add_argument("--max-facts", type=int, default=6)
 
     relation = sub.add_parser("graph-relation-search")
     relation.add_argument("--symbol", required=True)
@@ -367,6 +381,13 @@ def run(arguments: Sequence[str] = ()) -> Dict[str, Any]:
         )
     if args.command == "graph-symbol-search":
         return graph_symbol_search(layout, args.query, max_results=args.limit)
+    if args.command == "graph-path-context":
+        return graph_path_context(
+            layout,
+            args.path,
+            max_neighbors=args.max_neighbors,
+            max_facts=args.max_facts,
+        )
     if args.command == "graph-relation-search":
         return graph_relation_search(layout, args.symbol, max_depth=args.max_depth)
     if args.command == "graph-node-source":

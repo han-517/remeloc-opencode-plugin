@@ -6,6 +6,7 @@ import hashlib
 import math
 import re
 from collections import Counter
+from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from remeloc.compiler import classify_task
@@ -21,6 +22,19 @@ GRAPH_RELATIONS = (
     "contained",
     "inherits",
     "inherited",
+)
+
+GRAPH_PATH_CONTEXT_SCHEMA_VERSION = 1
+GRAPH_PATH_CONTEXT_MAX_ANCHORS = 6
+GRAPH_PATH_CONTEXT_MAX_NEIGHBORS = 3
+GRAPH_PATH_CONTEXT_MAX_FACTS = 6
+_GRAPH_PATH_CONTEXT_RELATIONS = (
+    ("imports", "imports", "out"),
+    ("imported_by", "imports", "in"),
+    ("invokes", "invokes", "out"),
+    ("invoked_by", "invokes", "in"),
+    ("inherits", "inherits", "out"),
+    ("inherited_by", "inherits", "in"),
 )
 
 _RELEVANCE_STOPWORDS = {
@@ -61,6 +75,13 @@ _RELEVANCE_STOPWORDS = {
     "work",
 }
 
+_CJK_RUN_PATTERN = re.compile(
+    r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0002fa1f]+"
+)
+_CJK_NGRAM_WIDTHS = (2, 3)
+_MAX_CJK_RUN_CHARS = 64
+_MAX_CJK_TOKENS = 256
+
 
 def _relevance_tokens(text: str) -> set[str]:
     return {
@@ -100,7 +121,7 @@ def _relation_node_ids(tree: Any) -> List[str]:
 
 
 def _tokens(text: str) -> List[str]:
-    """Use the paper implementation's identifier/path tokenization."""
+    """Tokenize identifiers, paths, and bounded CJK phrases."""
 
     tokens: List[str] = []
     for raw_token in re.findall(r"[A-Za-z_][A-Za-z0-9_]*|[0-9]+", text):
@@ -111,6 +132,27 @@ def _tokens(text: str) -> List[str]:
             tokens.append(token)
             if len(token) > 3 and token.endswith("s"):
                 tokens.append(token[:-1])
+
+    cjk_tokens: List[str] = []
+    seen_cjk: set[str] = set()
+    for raw_run in _CJK_RUN_PATTERN.findall(text):
+        run = raw_run[:_MAX_CJK_RUN_CHARS]
+        candidates = [raw_run] if 2 <= len(raw_run) <= _MAX_CJK_RUN_CHARS else []
+        for width in _CJK_NGRAM_WIDTHS:
+            candidates.extend(
+                run[index : index + width]
+                for index in range(max(0, len(run) - width + 1))
+            )
+        for candidate in candidates:
+            if candidate in seen_cjk:
+                continue
+            seen_cjk.add(candidate)
+            cjk_tokens.append(candidate)
+            if len(cjk_tokens) >= _MAX_CJK_TOKENS:
+                break
+        if len(cjk_tokens) >= _MAX_CJK_TOKENS:
+            break
+    tokens.extend(cjk_tokens)
     return tokens
 
 
@@ -233,6 +275,8 @@ def graph_symbol_search(
                 "node_id": node_id,
                 "node_type": attributes.get("type"),
                 "language": attributes.get("language"),
+                "symbol_name": attributes.get("symbol_name"),
+                "start_line": attributes.get("start_line"),
                 "score": round(score, 4),
                 "path": node_id.split(":", 1)[0],
             }
@@ -242,6 +286,295 @@ def graph_symbol_search(
         "repository_root": str(layout.root),
         "path_semantics": "node paths are repository-relative",
         "matches": matches,
+    }
+
+
+def _validated_repository_relative_path(value: str) -> str:
+    """Accept only exact, canonical repository-relative graph paths."""
+
+    if not isinstance(value, str) or not value or "\x00" in value:
+        raise ValueError("graph path must be a non-empty repository-relative path")
+    if "\\" in value:
+        raise ValueError("graph path must use repository-relative POSIX separators")
+    posix_path = PurePosixPath(value)
+    windows_path = PureWindowsPath(value)
+    if (
+        posix_path.is_absolute()
+        or windows_path.is_absolute()
+        or bool(windows_path.drive)
+        or any(part in {"", ".", ".."} for part in value.split("/"))
+        or posix_path.as_posix() != value
+    ):
+        raise ValueError("graph path must be an exact repository-relative path")
+    return value
+
+
+def _path_context_descriptor(graph: Any, node_id: str) -> Dict[str, Any]:
+    attributes = dict(graph.nodes[node_id])
+    return {
+        "path": str(node_id).split(":", 1)[0],
+        "symbol": attributes.get("symbol_name"),
+        "line": attributes.get("start_line"),
+    }
+
+
+def _path_context_relation_candidates(
+    graph: Any,
+    local_ids: Sequence[str],
+    *,
+    target_path: str,
+    relation_name: str,
+    edge_type: str,
+    direction: str,
+) -> List[Dict[str, Any]]:
+    candidates: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+    for local_id in local_ids:
+        edges = (
+            graph.in_edges(local_id, data=True)
+            if direction == "in"
+            else graph.out_edges(local_id, data=True)
+        )
+        for source, target, attributes in edges:
+            if str(attributes.get("type") or "") != edge_type:
+                continue
+            neighbor_id = str(source if direction == "in" else target)
+            anchor = _path_context_descriptor(graph, str(local_id))
+            neighbor = _path_context_descriptor(graph, neighbor_id)
+            if neighbor["path"] == target_path:
+                continue
+            candidate = {
+                "kind": relation_name,
+                "anchor_symbol": anchor["symbol"],
+                "neighbor_path": neighbor["path"],
+                "neighbor_symbol": neighbor["symbol"],
+                "line": neighbor["line"],
+                "_neighbor_id": neighbor_id,
+            }
+            key = (
+                candidate["kind"],
+                candidate["anchor_symbol"] or "",
+                candidate["neighbor_path"],
+                candidate["neighbor_symbol"] or "",
+                candidate["line"] if candidate["line"] is not None else -1,
+            )
+            candidates[key] = candidate
+    return [candidates[key] for key in sorted(candidates)]
+
+
+def _contained_path_context_anchors(graph: Any, path: str) -> List[str]:
+    """Collect and prioritize concrete symbols below one exact target file."""
+
+    queue = [path]
+    visited = {path}
+    anchors: List[str] = []
+    direct_owner_ids = {
+        str(target)
+        for _source, target, attributes in graph.out_edges(path, data=True)
+        if str(attributes.get("type") or "") == "contains"
+        and str(graph.nodes[target].get("type") or "") in {"class", "function"}
+    }
+    while queue:
+        current = queue.pop(0)
+        children = sorted(
+            {
+                str(target)
+                for _source, target, attributes in graph.out_edges(current, data=True)
+                if str(attributes.get("type") or "") == "contains"
+                and target not in visited
+            }
+        )
+        for child in children:
+            visited.add(child)
+            child_type = str(graph.nodes[child].get("type") or "")
+            if child_type in {"class", "function"}:
+                anchors.append(child)
+            queue.append(child)
+    target_stem = PurePosixPath(path).stem
+
+    def priority(node_id: str) -> Tuple[Any, ...]:
+        attributes = graph.nodes[node_id]
+        symbol = str(attributes.get("symbol_name") or "")
+        if symbol == target_stem:
+            tier = 0
+        elif symbol == f"{target_stem}.build":
+            tier = 1
+        elif node_id in direct_owner_ids:
+            tier = 2
+        elif symbol.startswith(f"{target_stem}."):
+            tier = 3
+        elif symbol.endswith(".build"):
+            tier = 4
+        else:
+            tier = 5
+        return (
+            tier,
+            attributes.get("start_line") is None,
+            attributes.get("start_line") or 0,
+            symbol,
+            node_id,
+        )
+
+    return sorted(
+        set(anchors),
+        key=priority,
+    )
+
+
+def _bounded_path_context_facts(
+    candidates: Dict[str, List[Dict[str, Any]]],
+    anchor_ids: set[str],
+    *,
+    max_neighbors: int,
+    max_facts: int,
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    facts: List[Dict[str, Any]] = []
+    selected_neighbors: List[str] = []
+    selected_neighbor_set: set[str] = set()
+    depth = 0
+    while len(facts) < max_facts:
+        added_at_depth = False
+        for relation_name, _edge_type, _direction in _GRAPH_PATH_CONTEXT_RELATIONS:
+            relation_candidates = candidates[relation_name]
+            if depth >= len(relation_candidates):
+                continue
+            candidate = relation_candidates[depth]
+            neighbor_id = candidate["_neighbor_id"]
+            if (
+                neighbor_id not in anchor_ids
+                and neighbor_id not in selected_neighbor_set
+            ):
+                if len(selected_neighbors) >= max_neighbors:
+                    continue
+                selected_neighbors.append(neighbor_id)
+                selected_neighbor_set.add(neighbor_id)
+            facts.append(
+                {
+                    key: value
+                    for key, value in candidate.items()
+                    if not key.startswith("_")
+                }
+            )
+            added_at_depth = True
+            if len(facts) >= max_facts:
+                break
+        if not added_at_depth:
+            break
+        depth += 1
+    return facts, selected_neighbors
+
+
+def _graph_path_target_context(
+    graph: Any,
+    path: str,
+    *,
+    max_neighbors: int,
+    max_facts: int,
+) -> Dict[str, Any]:
+    result = {
+        "target": {"path": path},
+        "found": False,
+        "anchors": [],
+        "neighbors": [],
+        "facts": [],
+        "omitted": {"anchors": 0, "neighbors": 0, "facts": 0},
+    }
+    if path not in graph or str(graph.nodes[path].get("type") or "") != "file":
+        return result
+
+    contained_anchor_ids = _contained_path_context_anchors(graph, path)
+    selected_anchor_ids = contained_anchor_ids[:GRAPH_PATH_CONTEXT_MAX_ANCHORS]
+    anchor_ids = {path, *selected_anchor_ids}
+    relation_candidates: Dict[str, List[Dict[str, Any]]] = {}
+    for relation_name, edge_type, direction in _GRAPH_PATH_CONTEXT_RELATIONS:
+        if edge_type == "imports":
+            local_ids = [path] if direction == "out" else [path, *selected_anchor_ids]
+        else:
+            local_ids = selected_anchor_ids
+        relation_candidates[relation_name] = _path_context_relation_candidates(
+            graph,
+            local_ids,
+            target_path=path,
+            relation_name=relation_name,
+            edge_type=edge_type,
+            direction=direction,
+        )
+
+    facts, selected_neighbor_ids = _bounded_path_context_facts(
+        relation_candidates,
+        anchor_ids,
+        max_neighbors=max_neighbors,
+        max_facts=max_facts,
+    )
+    all_neighbor_ids = {
+        candidate["_neighbor_id"]
+        for relation_candidates_for_kind in relation_candidates.values()
+        for candidate in relation_candidates_for_kind
+        if candidate["_neighbor_id"] not in anchor_ids
+    }
+    all_fact_count = sum(len(items) for items in relation_candidates.values())
+    return {
+        "target": {"path": path},
+        "found": True,
+        "anchors": [
+            {
+                "symbol": graph.nodes[node_id].get("symbol_name"),
+                "line": graph.nodes[node_id].get("start_line"),
+            }
+            for node_id in selected_anchor_ids
+        ],
+        "neighbors": [
+            _path_context_descriptor(graph, node_id)
+            for node_id in selected_neighbor_ids
+        ],
+        "facts": facts,
+        "omitted": {
+            "anchors": max(0, len(contained_anchor_ids) - len(selected_anchor_ids)),
+            "neighbors": max(0, len(all_neighbor_ids) - len(selected_neighbor_ids)),
+            "facts": max(0, all_fact_count - len(facts)),
+        },
+    }
+
+
+def graph_path_context(
+    layout: RepoLayout,
+    paths: Sequence[str],
+    *,
+    max_neighbors: int = GRAPH_PATH_CONTEXT_MAX_NEIGHBORS,
+    max_facts: int = GRAPH_PATH_CONTEXT_MAX_FACTS,
+) -> Dict[str, Any]:
+    """Return bounded structural context for exact repository-relative files."""
+
+    if not 1 <= max_neighbors <= GRAPH_PATH_CONTEXT_MAX_NEIGHBORS:
+        raise ValueError(
+            f"max_neighbors must be between 1 and {GRAPH_PATH_CONTEXT_MAX_NEIGHBORS}"
+        )
+    if not 1 <= max_facts <= GRAPH_PATH_CONTEXT_MAX_FACTS:
+        raise ValueError(
+            f"max_facts must be between 1 and {GRAPH_PATH_CONTEXT_MAX_FACTS}"
+        )
+    if isinstance(paths, str):
+        paths = [paths]
+    normalized_paths = sorted(
+        {_validated_repository_relative_path(path) for path in paths}
+    )
+    if not normalized_paths:
+        raise ValueError("at least one graph path is required")
+    graph = load_graph(layout)
+    return {
+        "schema_version": GRAPH_PATH_CONTEXT_SCHEMA_VERSION,
+        "limits": {
+            "max_neighbors": max_neighbors,
+            "max_facts": max_facts,
+        },
+        "targets": [
+            _graph_path_target_context(
+                graph,
+                path,
+                max_neighbors=max_neighbors,
+                max_facts=max_facts,
+            )
+            for path in normalized_paths
+        ],
     }
 
 
